@@ -37,7 +37,7 @@ static void ndL_open_syslog()
     }
 
     setlogmask(LOG_UPTO(LOG_DEBUG));
-    openlog("ndppd", LOG_CONS | LOG_NDELAY | LOG_PERROR | LOG_PID, LOG_DAEMON);
+    openlog("ndppd", LOG_CONS | LOG_NDELAY | LOG_PID | (nd_daemonized ? 0 : LOG_PERROR), LOG_DAEMON);
     ndL_syslog_opened = true;
 }
 
