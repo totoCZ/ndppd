@@ -26,7 +26,7 @@ endif
 
 WARN_CFLAGS := -Wall -Wextra -Werror \
 	-Wformat=2 -Wno-format-nonliteral -Werror=format-security -Wshadow \
-	-Wno-missing-braces -Wno-missing-field-initializers
+	-Wno-missing-braces -Wno-missing-field-initializers -Wno-address-of-packed-member
 
 ALL_CPPFLAGS := $(HARDEN_CPPFLAGS) $(CPPFLAGS)
 ALL_CFLAGS   := -std=gnu99 $(CFLAGS) $(HARDEN_CFLAGS) -fno-strict-aliasing $(WARN_CFLAGS)
