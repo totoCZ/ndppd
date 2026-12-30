@@ -1,5 +1,11 @@
-cmake_minimum_required(VERSION 3.13)
+cmake_minimum_required(VERSION 3.14)
 project(ndppd C)
+
+include(CheckPIESupported)
+check_pie_supported(OUTPUT_VARIABLE pie_error LANGUAGES C)
+if(NOT CMAKE_C_LINK_PIE_SUPPORTED)
+    message(WARNING "PIE is not supported at link time: ${pie_error}")
+endif()
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
