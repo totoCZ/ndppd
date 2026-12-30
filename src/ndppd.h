@@ -170,7 +170,8 @@ struct nd_rt_route {
     unsigned oif;
     unsigned pflen;
     unsigned table;
-    bool owned; // If this route is owned by ndppd.
+    bool owned;  // If this route is owned by ndppd.
+    bool onlink; // Direct on-link route (no gateway).
 };
 
 struct nd_rt_addr {
@@ -275,6 +276,14 @@ void nd_addr_combine(const nd_addr_t *first, const nd_addr_t *second, unsigned p
 
 bool nd_addr_is_unspecified(const nd_addr_t *addr);
 
+bool nd_addr_is_linklocal(const nd_addr_t *addr);
+
+bool nd_addr_is_loopback(const nd_addr_t *addr);
+
+bool nd_addr_is_v4mapped(const nd_addr_t *addr);
+
+bool nd_addr_is_solicited_node(const nd_addr_t *addr, const nd_addr_t *tgt);
+
 uint32_t nd_addr_hash(const nd_addr_t *addr);
 
 /*! Returns the string representation of link-layer address <tt>addr</tt>.
@@ -287,6 +296,8 @@ const char *nd_ll_ntoa(const nd_lladdr_t *addr);
 bool nd_lladdr_eq(const nd_lladdr_t *first, const nd_lladdr_t *second);
 
 bool nd_lladdr_is_unspecified(const nd_lladdr_t *lladdr);
+
+bool nd_lladdr_is_multicast(const nd_lladdr_t *lladdr);
 
 /*
  * proxy.c
@@ -365,15 +376,21 @@ extern bool nd_opt_syslog;
 
 void nd_log_printf(nd_loglevel_t level, const char *fmt, ...);
 
+#define nd_log_if(level, fmt, ...)                                                                                     \
+    do {                                                                                                               \
+        if ((level) <= nd_opt_verbosity)                                                                               \
+            nd_log_printf((level), fmt, ##__VA_ARGS__);                                                                \
+    } while (0)
+
 #ifdef NDPPD_NO_TRACE
-#    define nd_log_trace(fmt, ...) (void)
+#    define nd_log_trace(fmt, ...) ((void)0)
 #else
-#    define nd_log_trace(fmt, ...) nd_log_printf(ND_LOG_TRACE, fmt, ##__VA_ARGS__)
+#    define nd_log_trace(fmt, ...) nd_log_if(ND_LOG_TRACE, fmt, ##__VA_ARGS__)
 #endif
 
-#define nd_log_error(fmt, ...) nd_log_printf(ND_LOG_ERROR, fmt, ##__VA_ARGS__)
-#define nd_log_info(fmt, ...) nd_log_printf(ND_LOG_INFO, fmt, ##__VA_ARGS__)
-#define nd_log_debug(fmt, ...) nd_log_printf(ND_LOG_DEBUG, fmt, ##__VA_ARGS__)
+#define nd_log_error(fmt, ...) nd_log_if(ND_LOG_ERROR, fmt, ##__VA_ARGS__)
+#define nd_log_info(fmt, ...) nd_log_if(ND_LOG_INFO, fmt, ##__VA_ARGS__)
+#define nd_log_debug(fmt, ...) nd_log_if(ND_LOG_DEBUG, fmt, ##__VA_ARGS__)
 
 /*
  * rt.c
@@ -386,6 +403,7 @@ void nd_rt_cleanup();
 bool nd_rt_query_addresses();
 bool nd_rt_query_routes();
 nd_rt_route_t *nd_rt_find_route(const nd_addr_t *addr, unsigned table);
+bool nd_rt_is_onlink(unsigned ifindex, const nd_addr_t *addr);
 bool nd_rt_add_route(nd_addr_t *dst, unsigned pflen, unsigned oif, unsigned table);
 bool nd_rt_remove_route(nd_addr_t *dst, unsigned pflen, unsigned table);
 void nd_rt_remove_owned_routes();

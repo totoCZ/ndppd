@@ -25,6 +25,7 @@
 #include <netinet/ip6.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
 
@@ -32,6 +33,7 @@
 #    include <linux/filter.h>
 #    include <linux/if_ether.h>
 #    include <linux/if_packet.h>
+#    include <net/if_arp.h>
 #    include <netinet/if_ether.h>
 #else
 #    include <fcntl.h>
@@ -65,6 +67,47 @@ typedef struct __attribute__((packed)) {
     struct ip6_hdr ip6h;
 } ndL_ip6_msg_t;
 
+static bool ndL_parse_nd_options(const uint8_t *opts, size_t opts_len, bool is_ns, bool src_is_unspec,
+                                 const nd_lladdr_t **sllao_out)
+{
+    const nd_lladdr_t *sllao = NULL;
+
+    while (opts_len >= 8) {
+        const struct nd_opt_hdr *opt = (const struct nd_opt_hdr *)opts;
+
+        /* RFC 4861 §4.6 / §7.1.1 / §7.1.2: MUST discard if any option has length zero. */
+        if (opt->nd_opt_len == 0)
+            return false;
+
+        size_t opt_bytes = (size_t)opt->nd_opt_len * 8;
+        if (opt_bytes > opts_len)
+            return false; /* truncated option — discard entire packet */
+
+        if (is_ns && opt->nd_opt_type == ND_OPT_SOURCE_LINKADDR) {
+            /* RFC 4861 §7.1.1: DAD (unspecified source) MUST NOT include SLLAO. */
+            if (src_is_unspec)
+                return false;
+
+            if (opt->nd_opt_len != 1)
+                return false;
+
+            sllao = (const nd_lladdr_t *)(opts + 2);
+        }
+
+        opts += opt_bytes;
+        opts_len -= opt_bytes;
+    }
+
+    /* Trailing bytes < 8 cannot form a valid ND option. */
+    if (opts_len != 0)
+        return false;
+
+    if (sllao_out)
+        *sllao_out = sllao;
+
+    return true;
+}
+
 static void ndL_handle_ns(nd_iface_t *iface, struct ip6_hdr *ip6h, struct icmp6_hdr *ih, size_t len,
                           const nd_lladdr_t *eth_src)
 {
@@ -79,91 +122,145 @@ static void ndL_handle_ns(nd_iface_t *iface, struct ip6_hdr *ip6h, struct icmp6_
     }
 
     struct nd_neighbor_solicit *ns = (struct nd_neighbor_solicit *)ih;
+    const nd_addr_t *src = (const nd_addr_t *)&ip6h->ip6_src;
+    const nd_addr_t *dst = (const nd_addr_t *)&ip6h->ip6_dst;
+    const nd_addr_t *tgt = (const nd_addr_t *)&ns->nd_ns_target;
 
     /* RFC 4861 §7.1.1: Target Address MUST NOT be a multicast address. */
-    if (nd_addr_is_multicast((nd_addr_t *)&ns->nd_ns_target)) {
+    if (nd_addr_is_multicast(tgt)) {
         nd_log_debug("%s: NS target is multicast, drop", iface->name);
         return;
     }
 
-    nd_lladdr_t *src_ll = NULL;
+    /* Reject frames with invalid, multicast/broadcast, or our own Ethernet source MAC. */
+    if (nd_lladdr_is_multicast(eth_src) || nd_lladdr_is_unspecified(eth_src) || nd_lladdr_eq(eth_src, &iface->lladdr)) {
+        nd_log_debug("%s: NS invalid Ethernet source MAC [%s], drop", iface->name, nd_ll_ntoa(eth_src));
+        return;
+    }
 
-    if (!nd_addr_is_unspecified((nd_addr_t *)&ip6h->ip6_src)) {
-        /* RFC 4861 §4.6: MUST discard if any option has length zero.
-         * Iterate all options to find SLLAO (RFC 4861 §4.3). */
-        uint8_t *opts = (uint8_t *)ns + sizeof(struct nd_neighbor_solicit);
-        size_t opts_len = len - sizeof(struct nd_neighbor_solicit);
+    /* RFC 4861 §4.3: NS destination MUST be either the target address (unicast NUD) or
+     * the target's solicited-node multicast address. */
+    if (!nd_addr_eq(dst, tgt) && !nd_addr_is_solicited_node(dst, tgt)) {
+        nd_log_debug("%s: NS dst=%s invalid for tgt=%s, drop", iface->name, nd_ntoa(dst), nd_ntoa(tgt));
+        return;
+    }
 
-        while (opts_len >= 8) {
-            struct nd_opt_hdr *opt = (struct nd_opt_hdr *)opts;
+    /* Reject illegal IPv6 source addresses. */
+    if (nd_addr_is_multicast(src) || nd_addr_is_loopback(src) || nd_addr_is_v4mapped(src)) {
+        nd_log_debug("%s: NS illegal src=%s, drop", iface->name, nd_ntoa(src));
+        return;
+    }
 
-            if (opt->nd_opt_len == 0)
-                return; /* RFC 4861 §4.6: discard entire packet */
+    bool src_is_unspec = nd_addr_is_unspecified(src);
 
-            size_t opt_bytes = (size_t)opt->nd_opt_len * 8;
-            if (opt_bytes > opts_len)
-                break; /* truncated option — stop parsing */
-
-            if (opt->nd_opt_type == ND_OPT_SOURCE_LINKADDR && opt->nd_opt_len == 1)
-                src_ll = (nd_lladdr_t *)(opts + 2);
-
-            opts += opt_bytes;
-            opts_len -= opt_bytes;
+    if (src_is_unspec) {
+        /* RFC 4861 §7.1.1: DAD NS MUST be sent to solicited-node multicast. */
+        if (!nd_addr_is_solicited_node(dst, tgt)) {
+            nd_log_debug("%s: DAD NS dst=%s not solicited-node multicast, drop", iface->name, nd_ntoa(dst));
+            return;
         }
+    } else if (!nd_addr_is_linklocal(src)) {
+        /* GUA/ULA source MUST belong to a local on-link subnet of this interface.
+         * Drops any off-link or internet-sourced GUA before reaching proxy/session state. */
+        if (!nd_rt_is_onlink(iface->index, src)) {
+            nd_log_debug("%s: NS off-link src=%s, drop", iface->name, nd_ntoa(src));
+            return;
+        }
+    }
 
+    const nd_lladdr_t *src_ll = NULL;
+    const uint8_t *opts = (const uint8_t *)ns + sizeof(struct nd_neighbor_solicit);
+    size_t opts_len = len - sizeof(struct nd_neighbor_solicit);
+
+    if (!ndL_parse_nd_options(opts, opts_len, true, src_is_unspec, &src_ll)) {
+        nd_log_debug("%s: NS invalid/malformed options, drop", iface->name);
+        return;
+    }
+
+    if (!src_is_unspec) {
         /* RFC 4861 §7.7.3: NUD unicast NS SHOULD omit SLLAO since the sender already knows the
          * link-layer address.  Fall back to the Ethernet source MAC so we can send a solicited NA
          * (SOLICITED=1) back to the probe sender — an unsolicited NA (SOLICITED=0) does not
          * satisfy a NUD PROBE transition per §7.3.5. */
         if (!src_ll)
-            src_ll = (nd_lladdr_t *)eth_src;
+            src_ll = eth_src;
+
+        if (nd_lladdr_is_multicast(src_ll) || nd_lladdr_is_unspecified(src_ll) ||
+            nd_lladdr_eq(src_ll, &iface->lladdr)) {
+            nd_log_debug("%s: NS invalid SLLAO MAC [%s], drop", iface->name, nd_ll_ntoa(src_ll));
+            return;
+        }
     }
 
-    nd_proxy_handle_ns(iface->proxy, (nd_addr_t *)&ip6h->ip6_src, (nd_addr_t *)&ip6h->ip6_dst,
-                       (nd_addr_t *)&ns->nd_ns_target, src_ll);
+    nd_proxy_handle_ns(iface->proxy, src, dst, tgt, src_ll);
 }
 
-static void ndL_handle_na(nd_iface_t *iface, struct icmp6_hdr *ih, size_t len)
+static void ndL_handle_na(nd_iface_t *iface, struct ip6_hdr *ip6h, struct icmp6_hdr *ih, size_t len)
 {
     if (len < sizeof(struct nd_neighbor_advert))
         return;
 
     struct nd_neighbor_advert *na = (struct nd_neighbor_advert *)ih;
+    const nd_addr_t *src = (const nd_addr_t *)&ip6h->ip6_src;
+    const nd_addr_t *dst = (const nd_addr_t *)&ip6h->ip6_dst;
+    const nd_addr_t *tgt = (const nd_addr_t *)&na->nd_na_target;
 
-    nd_log_trace("Handle NA tgt=%s", nd_ntoa((nd_addr_t *)&na->nd_na_target));
+    /* RFC 4861 §7.1.2: Target Address MUST NOT be a multicast address. */
+    if (nd_addr_is_multicast(tgt)) {
+        nd_log_debug("%s: NA target is multicast, drop", iface->name);
+        return;
+    }
 
-    nd_session_t *session = nd_session_find_r((nd_addr_t *)&na->nd_na_target, iface);
+    /* Reject illegal NA source addresses. */
+    if (nd_addr_is_unspecified(src) || nd_addr_is_multicast(src) || nd_addr_is_loopback(src) ||
+        nd_addr_is_v4mapped(src)) {
+        nd_log_debug("%s: NA illegal src=%s, drop", iface->name, nd_ntoa(src));
+        return;
+    }
+
+    /* RFC 4861 §7.1.2: If destination is multicast, Solicited flag MUST be zero. */
+    if (nd_addr_is_multicast(dst) && (na->nd_na_flags_reserved & ND_NA_FLAG_SOLICITED)) {
+        nd_log_debug("%s: NA multicast dst with SOLICITED flag, drop", iface->name);
+        return;
+    }
+
+    /* NA source must be link-local, on-link on this interface, or the target itself
+     * (e.g., downstream host replying from its own /128 GUA on a point-to-point veth). */
+    if (!nd_addr_is_linklocal(src) && !nd_addr_eq(src, tgt) && !nd_rt_is_onlink(iface->index, src)) {
+        nd_log_debug("%s: NA off-link src=%s, drop", iface->name, nd_ntoa(src));
+        return;
+    }
+
+    const uint8_t *opts = (const uint8_t *)na + sizeof(struct nd_neighbor_advert);
+    size_t opts_len = len - sizeof(struct nd_neighbor_advert);
+
+    if (!ndL_parse_nd_options(opts, opts_len, false, false, NULL)) {
+        nd_log_debug("%s: NA invalid/malformed options, drop", iface->name);
+        return;
+    }
+
+    nd_log_trace("Handle NA tgt=%s", nd_ntoa(tgt));
+
+    nd_session_t *session = nd_session_find_r(tgt, iface);
 
     if (!session) {
-        nd_log_trace("%s: NA for %s has no matching session, drop", iface->name, nd_ntoa((nd_addr_t *)&na->nd_na_target));
+        nd_log_trace("%s: NA for %s has no matching session, drop", iface->name, nd_ntoa(tgt));
         return;
     }
 
     nd_session_handle_na(session);
 }
 
-static void ndL_handle_mlq(nd_iface_t *iface)
-{
-    (void)iface;
-    nd_log_error("(mlq) in");
-}
-
-static void ndL_handle_mlr(nd_iface_t *iface)
-{
-    (void)iface;
-    nd_log_error("(mlr) in");
-}
-
 static uint16_t ndL_calculate_checksum(uint32_t sum, const void *data, size_t length)
 {
-    uint8_t *p = (uint8_t *)data;
+    const uint8_t *p = (const uint8_t *)data;
 
     for (size_t i = 0; i < length; i += 2) {
         if (i + 1 < length) {
-            sum += ntohs(*(uint16_t *)p);
+            sum += ((uint16_t)p[0] << 8) | p[1];
             p += 2;
         } else {
-            sum += *p++;
+            sum += (uint16_t)(*p++) << 8;
         }
 
         if (sum > 0xffff)
@@ -201,57 +298,65 @@ static uint16_t ndL_calculate_icmp6_checksum(struct ip6_hdr *ip6_hdr, struct icm
 
 static void ndL_handle_msg(nd_iface_t *iface, ndL_ip6_msg_t *msg)
 {
-    size_t plen = ntohs(msg->ip6h.ip6_plen);
-    size_t i = 0;
-
-    if (msg->ip6h.ip6_nxt == IPPROTO_HOPOPTS) {
-        struct ip6_hbh *hbh = (void *)(msg + 1) + i;
-
-        if (plen - i < 8 || plen - i < 8U + (hbh->ip6h_len * 8U)) {
-            nd_log_debug("%s: truncated hop-by-hop header, drop", iface->name);
-            return;
-        }
-
-        i += 8 + 8 * hbh->ip6h_len;
-
-        if (hbh->ip6h_nxt != IPPROTO_ICMPV6) {
-            nd_log_trace("%s: hbh nxt=%d != ICMPv6, drop", iface->name, hbh->ip6h_nxt);
-            return;
-        }
-    } else if (msg->ip6h.ip6_nxt != IPPROTO_ICMPV6) {
-        nd_log_trace("%s: nxt=%d != ICMPv6, drop", iface->name, msg->ip6h.ip6_nxt);
+    /* Verify IPv6 version == 6 before inspecting any further header fields. */
+    if ((msg->ip6h.ip6_vfc >> 4) != 6) {
+        nd_log_trace("%s: non-IPv6 version %u, drop", iface->name, msg->ip6h.ip6_vfc >> 4);
         return;
     }
 
-    if (plen - i < sizeof(struct icmp6_hdr)) {
-        nd_log_debug("%s: ICMPv6 header truncated, drop", iface->name);
-        return;
-    }
-
-    struct icmp6_hdr *ih = (struct icmp6_hdr *)((void *)(msg + 1) + i);
-    uint16_t ilen = plen - i;
-
-    if (ndL_calculate_icmp6_checksum(&msg->ip6h, ih, ilen) != ih->icmp6_cksum) {
-        nd_log_debug("%s: ICMPv6 checksum mismatch (got %04x want %04x), drop",
-                     iface->name, ntohs(ih->icmp6_cksum),
-                     ntohs(ndL_calculate_icmp6_checksum(&msg->ip6h, ih, ilen)));
-        return;
-    }
-
-    /* RFC 4861 §6.1.1: hop limit MUST be 255 — reject anything that may have been forwarded. */
+    /* RFC 4861 §7.1.1 / §7.1.2: hop limit MUST be 255 — drop forwarded/internet packets
+     * before doing any payload parsing or checksum work. */
     if (msg->ip6h.ip6_hops != 255) {
         nd_log_debug("%s: hop limit %d != 255, drop", iface->name, msg->ip6h.ip6_hops);
         return;
     }
 
+    /* Require direct ICMPv6 next header (no extension headers). */
+    if (msg->ip6h.ip6_nxt != IPPROTO_ICMPV6) {
+        nd_log_trace("%s: nxt=%d != ICMPv6, drop", iface->name, msg->ip6h.ip6_nxt);
+        return;
+    }
+
+    size_t plen = ntohs(msg->ip6h.ip6_plen);
+
+    if (plen < sizeof(struct icmp6_hdr)) {
+        nd_log_debug("%s: ICMPv6 header truncated, drop", iface->name);
+        return;
+    }
+
+    struct icmp6_hdr *ih = (struct icmp6_hdr *)(msg + 1);
+
+    /* RFC 4861 §7.1.1 / §7.1.2: ICMP code MUST be 0. */
+    if (ih->icmp6_code != 0) {
+        nd_log_debug("%s: ICMPv6 code %d != 0, drop", iface->name, ih->icmp6_code);
+        return;
+    }
+
+    if (ih->icmp6_type == ND_NEIGHBOR_SOLICIT) {
+        if (plen < sizeof(struct nd_neighbor_solicit)) {
+            nd_log_debug("%s: NS too short (%zu), drop", iface->name, plen);
+            return;
+        }
+    } else if (ih->icmp6_type == ND_NEIGHBOR_ADVERT) {
+        if (plen < sizeof(struct nd_neighbor_advert)) {
+            nd_log_debug("%s: NA too short (%zu), drop", iface->name, plen);
+            return;
+        }
+    } else {
+        return;
+    }
+
+    uint16_t expected_cksum = ndL_calculate_icmp6_checksum(&msg->ip6h, ih, plen);
+    if (expected_cksum != ih->icmp6_cksum) {
+        nd_log_debug("%s: ICMPv6 checksum mismatch (got %04x want %04x), drop",
+                     iface->name, ntohs(ih->icmp6_cksum), ntohs(expected_cksum));
+        return;
+    }
+
     if (ih->icmp6_type == ND_NEIGHBOR_SOLICIT)
-        ndL_handle_ns(iface, &msg->ip6h, ih, ilen, (nd_lladdr_t *)msg->eh.ether_shost);
-    else if (ih->icmp6_type == ND_NEIGHBOR_ADVERT)
-        ndL_handle_na(iface, ih, ilen);
-    else if (ih->icmp6_type == MLD_LISTENER_QUERY)
-        ndL_handle_mlq(iface);
-    else if (ih->icmp6_type == MLD_LISTENER_REPORT)
-        ndL_handle_mlr(iface);
+        ndL_handle_ns(iface, &msg->ip6h, ih, plen, (const nd_lladdr_t *)msg->eh.ether_shost);
+    else
+        ndL_handle_na(iface, &msg->ip6h, ih, plen);
 }
 
 #ifdef __linux__
@@ -267,11 +372,12 @@ static void ndL_io_handler(nd_io_t *io, __attribute__((unused)) int events)
     for (;;) {
         ssize_t len = nd_io_recv(io, (struct sockaddr *)&lladdr, sizeof(lladdr), buf, sizeof(buf));
 
-        if (len == 0)
+        if (len <= 0)
             return;
 
-        if (len < 0)
-            return;
+        /* Drop outgoing frames (daemon's own sent NS/NA or local-kernel transmissions). */
+        if (lladdr.sll_pkttype == PACKET_OUTGOING)
+            continue;
 
         nd_iface_t *iface;
 
@@ -289,14 +395,14 @@ static void ndL_io_handler(nd_io_t *io, __attribute__((unused)) int events)
 
         ndL_ip6_msg_t *msg = (ndL_ip6_msg_t *)buf;
 
-        if (msg->eh.ether_type != ntohs(ETHERTYPE_IPV6)) {
+        if (msg->eh.ether_type != htons(ETHERTYPE_IPV6)) {
             nd_log_trace("non-IPv6 ethertype 0x%04x on %s, skip", ntohs(msg->eh.ether_type), iface->name);
             continue;
         }
 
-        if (ntohs(msg->ip6h.ip6_plen) != len - sizeof(ndL_ip6_msg_t)) {
-            nd_log_trace("plen mismatch on %s (plen=%u frame=%zd), skip",
-                         iface->name, ntohs(msg->ip6h.ip6_plen), len - sizeof(ndL_ip6_msg_t));
+        if ((size_t)ntohs(msg->ip6h.ip6_plen) != (size_t)len - sizeof(ndL_ip6_msg_t)) {
+            nd_log_trace("plen mismatch on %s (plen=%u frame=%zu), skip",
+                         iface->name, ntohs(msg->ip6h.ip6_plen), (size_t)len - sizeof(ndL_ip6_msg_t));
             continue;
         }
 
@@ -312,18 +418,30 @@ static void ndL_io_handler(nd_io_t *io, __attribute__((unused)) int events)
     for (;;) {
         ssize_t len = nd_io_read(io, buf, sizeof(buf));
 
-        if (len < 0) {
-            if (errno == EAGAIN) {
-                return;
-            }
-
-            nd_log_error("%s", strerror(errno));
+        if (len <= 0) {
+            if (len < 0 && errno != EAGAIN)
+                nd_log_error("%s", strerror(errno));
+            return;
         }
 
-        for (size_t i = 0; i < (size_t)len;) {
+        size_t ulen = (size_t)len;
+
+        for (size_t i = 0; i + sizeof(struct bpf_hdr) <= ulen;) {
             struct bpf_hdr *bpf_hdr = (struct bpf_hdr *)(buf + i);
+
+            if (bpf_hdr->bh_hdrlen < sizeof(struct bpf_hdr) || bpf_hdr->bh_hdrlen > ulen - i)
+                break;
+
             size_t pkt_offset = i + bpf_hdr->bh_hdrlen;
-            i += BPF_WORDALIGN(bpf_hdr->bh_hdrlen + bpf_hdr->bh_caplen);
+
+            if (bpf_hdr->bh_caplen > ulen - pkt_offset)
+                break;
+
+            size_t step = BPF_WORDALIGN(bpf_hdr->bh_hdrlen + bpf_hdr->bh_caplen);
+            if (step == 0 || step > ulen - i)
+                i = ulen;
+            else
+                i += step;
 
             if (bpf_hdr->bh_caplen < sizeof(ndL_ip6_msg_t)) {
                 continue;
@@ -331,11 +449,11 @@ static void ndL_io_handler(nd_io_t *io, __attribute__((unused)) int events)
 
             ndL_ip6_msg_t *msg = (ndL_ip6_msg_t *)(buf + pkt_offset);
 
-            if (msg->eh.ether_type != ntohs(ETHERTYPE_IPV6)) {
+            if (msg->eh.ether_type != htons(ETHERTYPE_IPV6)) {
                 continue;
             }
 
-            if (ntohs(msg->ip6h.ip6_plen) != bpf_hdr->bh_caplen - sizeof(ndL_ip6_msg_t)) {
+            if ((size_t)ntohs(msg->ip6h.ip6_plen) != bpf_hdr->bh_caplen - sizeof(ndL_ip6_msg_t)) {
                 continue;
             }
 
@@ -352,54 +470,37 @@ static bool ndL_configure_filter(nd_io_t *io)
 #endif
 
     static struct sock_filter filter[] = {
-        /* Load P->ether_type into A. */
+#ifdef __linux__
+        /* Drop outgoing frames (self-sent NS/NA or local-kernel traffic) in kernel. */
+        BPF_STMT(BPF_LD + BPF_W + BPF_ABS, (uint32_t)(SKF_AD_OFF + SKF_AD_PKTTYPE)),
+        BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, PACKET_OUTGOING, 15, 0),
+#endif
+        /* Load P->ether_type into A; drop if != ETHERTYPE_IPV6. */
         BPF_STMT(BPF_LD + BPF_H + BPF_ABS, offsetof(struct ether_header, ether_type)),
-        /* Drop packet if A != ETHERTYPE_IPV6. */
-        BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, ETHERTYPE_IPV6, 0, 17),
-        /* Load next header offset into X. */
-        BPF_STMT(BPF_LDX + BPF_W + BPF_IMM, sizeof(struct ether_header) + sizeof(struct ip6_hdr)),
-        /* Load P->ip6_nxt. */
+        BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, ETHERTYPE_IPV6, 0, 13),
+        /* Verify IPv6 version == 6. */
+        BPF_STMT(BPF_LD + BPF_B + BPF_ABS, sizeof(struct ether_header) + offsetof(struct ip6_hdr, ip6_vfc)),
+        BPF_STMT(BPF_ALU + BPF_AND + BPF_K, 0xf0),
+        BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, 0x60, 0, 10),
+        /* RFC 4861: Drop if Hop Limit != 255 (drops all routed/internet traffic in kernel). */
+        BPF_STMT(BPF_LD + BPF_B + BPF_ABS, sizeof(struct ether_header) + offsetof(struct ip6_hdr, ip6_hops)),
+        BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, 255, 0, 8),
+        /* Require direct ICMPv6 next header (no extension headers). */
         BPF_STMT(BPF_LD + BPF_B + BPF_ABS, sizeof(struct ether_header) + offsetof(struct ip6_hdr, ip6_nxt)),
-
-        /* Hop-by-hop */
-
-        /* Skip if A != IPPROTO_HOPOPTS. */
-        BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, IPPROTO_HOPOPTS, 0, 8),
-        /* Load X->ip6h_nxt into A. */
-        BPF_STMT(BPF_LD + BPF_B + BPF_IND, 0),
-        /* Save A into [0(nxt)]. */
-        BPF_STMT(BPF_ST, 0),
-        /* Load ip6h_len into A. */
-        BPF_STMT(BPF_LD + BPF_B + BPF_IND, 1),
-        /* Multiply by 8. */
-        BPF_STMT(BPF_ALU + BPF_MUL + BPF_K, 8),
-        /* Add 6. */
-        BPF_STMT(BPF_ALU + BPF_ADD + BPF_K, 8),
-        /* Add X. */
-        BPF_STMT(BPF_ALU + BPF_ADD + BPF_X, 0),
-        /* Copy A to X. */
-        BPF_STMT(BPF_MISC + BPF_TAX, 0),
-        /* Load [0(nxt)] into A. */
-        BPF_STMT(BPF_LD + BPF_MEM, 0),
-
-        /* ICMPv6 */
-
-        /* Fail if A != IPPROTO_ICMPV6. */
-        BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, IPPROTO_ICMPV6, 0, 5),
-        /* Load X->icmp6_type into A. */
-        BPF_STMT(BPF_LD + BPF_B + BPF_IND, offsetof(struct icmp6_hdr, icmp6_type)),
-        /* Succeed if A == ND_NEIGHBOR_SOLICIT. */
-        BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, ND_NEIGHBOR_SOLICIT, 4, 0),
-        /* Succeed if A == ND_NEIGHBOR_SOLICIT. */
-        BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, ND_NEIGHBOR_ADVERT, 3, 0),
-        /* Succeed if A == MLD_LISTENER_QUERY. */
-        BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, MLD_LISTENER_QUERY, 2, 0),
-        /* Succeed if A == MLD_LISTENER_REPORT. */
-        BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, MLD_LISTENER_REPORT, 1, 0),
+        BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, IPPROTO_ICMPV6, 0, 6),
+        /* RFC 4861 §7.1.1 / §7.1.2: Require ICMPv6 code == 0. */
+        BPF_STMT(BPF_LD + BPF_B + BPF_ABS,
+                 sizeof(struct ether_header) + sizeof(struct ip6_hdr) + offsetof(struct icmp6_hdr, icmp6_code)),
+        BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, 0, 0, 4),
+        /* Accept only ND Neighbor Solicitation (135) or Neighbor Advertisement (136). */
+        BPF_STMT(BPF_LD + BPF_B + BPF_ABS,
+                 sizeof(struct ether_header) + sizeof(struct ip6_hdr) + offsetof(struct icmp6_hdr, icmp6_type)),
+        BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, ND_NEIGHBOR_SOLICIT, 1, 0),
+        BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, ND_NEIGHBOR_ADVERT, 0, 1),
+        /* Keep packet (capped at userspace buffer size). */
+        BPF_STMT(BPF_RET + BPF_K, 1024),
         /* Drop packet. */
         BPF_STMT(BPF_RET + BPF_K, 0),
-        /* Keep packet. */
-        BPF_STMT(BPF_RET + BPF_K, (u_int32_t)-1),
     };
 
 #ifdef __linux__
@@ -455,10 +556,15 @@ nd_iface_t *nd_iface_open(const char *name, unsigned index)
     /* Determine link-layer address. */
 
     struct ifreq ifr = { 0 };
-    strcpy(ifr.ifr_name, name);
+    snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", name);
 
     if (ioctl(ndL_io->fd, SIOCGIFHWADDR, &ifr) < 0) {
         nd_log_error("Failed to determine link-layer address: %s", strerror(errno));
+        return NULL;
+    }
+
+    if (ifr.ifr_hwaddr.sa_family != ARPHRD_ETHER) {
+        nd_log_debug("Interface %s is not Ethernet (hwtype=%u), skip", name, ifr.ifr_hwaddr.sa_family);
         return NULL;
     }
 
@@ -495,8 +601,8 @@ nd_iface_t *nd_iface_open(const char *name, unsigned index)
 
     /* Bind to interface. */
 
-    struct ifreq ifr;
-    strcpy(ifr.ifr_name, name);
+    struct ifreq ifr = { 0 };
+    snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", name);
     if (ioctl(io->fd, BIOCSETIF, &ifr) < 0) {
         nd_log_error("Failed to bind to interface: %s", strerror(errno));
         nd_io_close(io);
@@ -532,13 +638,27 @@ nd_iface_t *nd_iface_open(const char *name, unsigned index)
         return NULL;
     }
 
+    if (sysctl_buflen < sizeof(struct if_msghdr) + sizeof(struct sockaddr_dl)) {
+        nd_log_error("Unexpected sysctl buffer size for interface %s", name);
+        nd_io_close(io);
+        return NULL;
+    }
+
+    struct sockaddr_dl *sdl = (struct sockaddr_dl *)(sysctl_buf + sizeof(struct if_msghdr));
+    if (sdl->sdl_alen != sizeof(nd_lladdr_t) ||
+        (size_t)((uint8_t *)LLADDR(sdl) - sysctl_buf) + sizeof(nd_lladdr_t) > sysctl_buflen) {
+        nd_log_error("Interface %s does not have a valid Ethernet link-layer address", name);
+        nd_io_close(io);
+        return NULL;
+    }
+
     if (!ndL_configure_filter(io)) {
         nd_log_error("Could not configure filter: %s", strerror(errno));
         nd_io_close(io);
         return NULL;
     }
 
-    nd_lladdr_t *lladdr = (nd_lladdr_t *)LLADDR((struct sockaddr_dl *)(sysctl_buf + sizeof(struct if_msghdr)));
+    nd_lladdr_t *lladdr = (nd_lladdr_t *)LLADDR(sdl);
 #endif
 
     iface = ND_NEW(nd_iface_t);
@@ -549,7 +669,7 @@ nd_iface_t *nd_iface_open(const char *name, unsigned index)
         .lladdr = *lladdr,
     };
 
-    strcpy(iface->name, name);
+    snprintf(iface->name, sizeof(iface->name), "%s", name);
 
     ND_LL_PREPEND(ndL_first_iface, iface, next);
 
@@ -646,8 +766,8 @@ ssize_t nd_iface_send_na(nd_iface_t *iface, const nd_addr_t *dst, const nd_lladd
     if (router)
         msg.na.nd_na_flags_reserved |= ND_NA_FLAG_ROUTER;
 
-    nd_log_info("Write NA tgt=%s [%s], dst=%s [%s(%s)]", //
-                nd_ntoa(tgt), nd_ll_ntoa(tgt_ll), nd_ntoa(dst), nd_ll_ntoa(dst_ll), iface->name);
+    nd_log_debug("Write NA tgt=%s [%s], dst=%s [%s(%s)]", //
+                 nd_ntoa(tgt), nd_ll_ntoa(tgt_ll), nd_ntoa(dst), nd_ll_ntoa(dst_ll), iface->name);
 
     return ndL_send_icmp6(iface, (ndL_ip6_msg_t *)&msg, sizeof(msg), dst_ll);
 }
@@ -693,7 +813,7 @@ bool nd_iface_startup()
         nd_log_error("Failed to configure BPF: %s", strerror(errno));
         nd_io_close(ndL_io);
         ndL_io = NULL;
-        return NULL;
+        return false;
     }
 
     ndL_io->handler = ndL_io_handler;

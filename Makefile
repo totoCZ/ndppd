@@ -12,7 +12,7 @@ MANDIR      ?= ${DESTDIR}${PREFIX}/share/man
 SBINDIR     ?= ${DESTDIR}${PREFIX}/sbin
 ASCIIDOCTOR ?= /usr/bin/asciidoctor
 
-CFLAGS := ${CFLAGS} -Werror -Wall -Wextra -Wno-missing-braces -Wno-missing-field-initializers
+CFLAGS := ${CFLAGS} -fno-strict-aliasing -Werror -Wall -Wextra -Wno-missing-braces -Wno-missing-field-initializers
 
 OBJS = $(patsubst %.c,%.o,$(wildcard src/*.c))
 
@@ -34,5 +34,11 @@ ndppd: ${OBJS}
 %.o: %.c
 	${CC} -c ${CPPFLAGS} $(CFLAGS) -o $@ $<
 
+test:
+	${CC} -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
+		-fno-strict-aliasing -Wall -Wextra -Wno-missing-braces -Wno-missing-field-initializers \
+		-Isrc tests/test_security.c -o tests/test_security
+	./tests/test_security
+
 clean:
-	rm -f ndppd ndppd.conf.5.gz ndppd.8.gz ${OBJS}
+	rm -rf ndppd ndppd.conf.5.gz ndppd.8.gz tests/test_security tests/test_security.dSYM ${OBJS}

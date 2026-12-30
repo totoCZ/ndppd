@@ -161,10 +161,13 @@ static void ndL_delete_addr(unsigned int index, nd_addr_t *addr, unsigned pflen)
 #ifdef __linux__
 static void ndL_handle_newaddr(struct ifaddrmsg *msg, int length)
 {
+    if (msg->ifa_family != AF_INET6 || length < 0)
+        return;
+
     nd_addr_t *addr = NULL;
 
     for (struct rtattr *rta = IFA_RTA(msg); RTA_OK(rta, length); rta = RTA_NEXT(rta, length)) {
-        if (rta->rta_type == IFA_ADDRESS) {
+        if (rta->rta_type == IFA_ADDRESS && rta->rta_len >= RTA_LENGTH(sizeof(nd_addr_t))) {
             addr = (nd_addr_t *)RTA_DATA(rta);
         }
     }
@@ -178,10 +181,13 @@ static void ndL_handle_newaddr(struct ifaddrmsg *msg, int length)
 
 static void ndL_handle_deladdr(struct ifaddrmsg *msg, int length)
 {
+    if (msg->ifa_family != AF_INET6 || length < 0)
+        return;
+
     nd_addr_t *addr = NULL;
 
     for (struct rtattr *rta = IFA_RTA(msg); RTA_OK(rta, length); rta = RTA_NEXT(rta, length)) {
-        if (rta->rta_type == IFA_ADDRESS) {
+        if (rta->rta_type == IFA_ADDRESS && rta->rta_len >= RTA_LENGTH(sizeof(nd_addr_t))) {
             addr = (nd_addr_t *)RTA_DATA(rta);
         }
     }
@@ -195,14 +201,20 @@ static void ndL_handle_deladdr(struct ifaddrmsg *msg, int length)
 
 static void ndL_handle_newroute(struct rtmsg *msg, int rtl)
 {
+    if (msg->rtm_family != AF_INET6 || msg->rtm_type != RTN_UNICAST || rtl < 0)
+        return;
+
     nd_addr_t *dst = NULL;
     int oif = 0;
+    bool has_gw = false;
 
     for (struct rtattr *rta = RTM_RTA(msg); RTA_OK(rta, rtl); rta = RTA_NEXT(rta, rtl)) {
-        if (rta->rta_type == RTA_OIF) {
+        if (rta->rta_type == RTA_OIF && rta->rta_len >= RTA_LENGTH(sizeof(int))) {
             oif = *(int *)RTA_DATA(rta);
-        } else if (rta->rta_type == RTA_DST) {
+        } else if (rta->rta_type == RTA_DST && rta->rta_len >= RTA_LENGTH(sizeof(nd_addr_t))) {
             dst = (nd_addr_t *)RTA_DATA(rta);
+        } else if (rta->rta_type == RTA_GATEWAY) {
+            has_gw = true;
         }
     }
 
@@ -216,6 +228,7 @@ static void ndL_handle_newroute(struct rtmsg *msg, int rtl)
         .oif = oif,
         .dst = *dst,
         .owned = msg->rtm_protocol == RTPROT_NDPPD,
+        .onlink = !has_gw,
     };
 
     ndL_new_route(&route);
@@ -223,13 +236,16 @@ static void ndL_handle_newroute(struct rtmsg *msg, int rtl)
 
 static void ndL_handle_delroute(struct rtmsg *msg, int rtl)
 {
+    if (msg->rtm_family != AF_INET6 || rtl < 0)
+        return;
+
     nd_addr_t *dst = NULL;
     int oif = 0;
 
     for (struct rtattr *rta = RTM_RTA(msg); RTA_OK(rta, rtl); rta = RTA_NEXT(rta, rtl)) {
-        if (rta->rta_type == RTA_OIF) {
+        if (rta->rta_type == RTA_OIF && rta->rta_len >= RTA_LENGTH(sizeof(int))) {
             oif = *(int *)RTA_DATA(rta);
-        } else if (rta->rta_type == RTA_DST) {
+        } else if (rta->rta_type == RTA_DST && rta->rta_len >= RTA_LENGTH(sizeof(nd_addr_t))) {
             dst = (nd_addr_t *)RTA_DATA(rta);
         }
     }
@@ -253,10 +269,16 @@ static void ndL_io_handler(__attribute__((unused)) nd_io_t *unused1, __attribute
     uint8_t buf[4096];
 
     for (;;) {
-        ssize_t len = nd_io_recv(ndL_io, NULL, 0, buf, sizeof(buf));
+        struct sockaddr_nl sa = { 0 };
+        ssize_t len = nd_io_recv(ndL_io, (struct sockaddr *)&sa, sizeof(sa), buf, sizeof(buf));
 
-        if (len < 0) {
+        if (len <= 0) {
             return;
+        }
+
+        /* Only accept netlink messages originating from the kernel (nl_pid == 0). */
+        if (sa.nl_pid != 0) {
+            continue;
         }
 
         for (struct nlmsghdr *hdr = (struct nlmsghdr *)buf; NLMSG_OK(hdr, len); hdr = NLMSG_NEXT(hdr, len)) {
@@ -266,51 +288,74 @@ static void ndL_io_handler(__attribute__((unused)) nd_io_t *unused1, __attribute
             }
 
             if (hdr->nlmsg_type == NLMSG_ERROR) {
-                struct nlmsgerr *e = (struct nlmsgerr *)NLMSG_DATA(hdr);
-                nd_log_error("rt: Netlink: %s (%d)", strerror(-e->error), e->msg.nlmsg_type);
+                if (hdr->nlmsg_len >= NLMSG_LENGTH(sizeof(struct nlmsgerr))) {
+                    struct nlmsgerr *e = (struct nlmsgerr *)NLMSG_DATA(hdr);
+                    nd_log_error("rt: Netlink: %s (%d)", strerror(-e->error), e->msg.nlmsg_type);
+                }
                 continue;
             }
 
             if (hdr->nlmsg_type == RTM_NEWROUTE) {
-                ndL_handle_newroute((struct rtmsg *)NLMSG_DATA(hdr), RTM_PAYLOAD(hdr));
+                if (hdr->nlmsg_len >= NLMSG_LENGTH(sizeof(struct rtmsg)))
+                    ndL_handle_newroute((struct rtmsg *)NLMSG_DATA(hdr), RTM_PAYLOAD(hdr));
             } else if (hdr->nlmsg_type == RTM_DELROUTE) {
-                ndL_handle_delroute((struct rtmsg *)NLMSG_DATA(hdr), RTM_PAYLOAD(hdr));
+                if (hdr->nlmsg_len >= NLMSG_LENGTH(sizeof(struct rtmsg)))
+                    ndL_handle_delroute((struct rtmsg *)NLMSG_DATA(hdr), RTM_PAYLOAD(hdr));
             } else if (hdr->nlmsg_type == RTM_NEWADDR) {
-                ndL_handle_newaddr((struct ifaddrmsg *)NLMSG_DATA(hdr), IFA_PAYLOAD(hdr));
+                if (hdr->nlmsg_len >= NLMSG_LENGTH(sizeof(struct ifaddrmsg)))
+                    ndL_handle_newaddr((struct ifaddrmsg *)NLMSG_DATA(hdr), IFA_PAYLOAD(hdr));
             } else if (hdr->nlmsg_type == RTM_DELADDR) {
-                ndL_handle_deladdr((struct ifaddrmsg *)NLMSG_DATA(hdr), IFA_PAYLOAD(hdr));
+                if (hdr->nlmsg_len >= NLMSG_LENGTH(sizeof(struct ifaddrmsg)))
+                    ndL_handle_deladdr((struct ifaddrmsg *)NLMSG_DATA(hdr), IFA_PAYLOAD(hdr));
             }
         }
     }
 }
 #else
-static void ndL_get_rtas(int addrs, struct sockaddr *sa, struct sockaddr **rtas)
+static void ndL_get_rtas(int addrs, struct sockaddr *sa, const uint8_t *end, struct sockaddr **rtas)
 {
     for (int i = 0; i < RTAX_MAX; i++) {
         if (addrs & (1 << i)) {
+            if ((const uint8_t *)sa + sizeof(struct sockaddr) > end) {
+                rtas[i] = NULL;
+                continue;
+            }
+            size_t step = sa->sa_len > 0 ? ((sa->sa_len + sizeof(u_long) - 1) & ~(sizeof(u_long) - 1)) : sizeof(u_long);
+            if ((const uint8_t *)sa + step > end) {
+                rtas[i] = NULL;
+                break;
+            }
             rtas[i] = sa;
-            sa = (void *)sa + ((sa->sa_len + sizeof(u_long) - 1) & ~(sizeof(u_long) - 1));
+            sa = (struct sockaddr *)((uint8_t *)sa + step);
         } else {
             rtas[i] = NULL;
         }
     }
 }
 
-static void ndL_handle_rt(struct rt_msghdr *hdr)
+static void ndL_handle_rt(struct rt_msghdr *hdr, size_t msglen)
 {
-    struct sockaddr *rtas[RTAX_MAX];
-    ndL_get_rtas(hdr->rtm_addrs, (struct sockaddr *)(hdr + 1), rtas);
+    if (msglen < sizeof(struct rt_msghdr))
+        return;
 
-    if (!rtas[RTAX_DST] || rtas[RTAX_DST]->sa_family != AF_INET6) {
+    struct sockaddr *rtas[RTAX_MAX] = { 0 };
+    ndL_get_rtas(hdr->rtm_addrs, (struct sockaddr *)(hdr + 1), (const uint8_t *)hdr + msglen, rtas);
+
+    if (!rtas[RTAX_DST] || rtas[RTAX_DST]->sa_family != AF_INET6 ||
+        rtas[RTAX_DST]->sa_len < sizeof(struct sockaddr_in6)) {
         return;
     }
 
     nd_addr_t *dst = (nd_addr_t *)&((struct sockaddr_in6 *)rtas[RTAX_DST])->sin6_addr;
     unsigned pflen = 0;
 
-    if (rtas[RTAX_NETMASK]) {
-        nd_addr_t *netmask = (nd_addr_t *)&((struct sockaddr_in6 *)rtas[RTAX_NETMASK])->sin6_addr;
-        pflen = nd_mask_to_pflen(netmask);
+    if (rtas[RTAX_NETMASK] && rtas[RTAX_NETMASK]->sa_len > offsetof(struct sockaddr_in6, sin6_addr)) {
+        struct sockaddr_in6 mask_sa = { 0 };
+        size_t copy_len = rtas[RTAX_NETMASK]->sa_len;
+        if (copy_len > sizeof(mask_sa))
+            copy_len = sizeof(mask_sa);
+        memcpy(&mask_sa, rtas[RTAX_NETMASK], copy_len);
+        pflen = nd_mask_to_pflen((nd_addr_t *)&mask_sa.sin6_addr);
     }
 
     // FIXME: Should we use RTAX_GATEWAY to get the interface index?
@@ -319,12 +364,13 @@ static void ndL_handle_rt(struct rt_msghdr *hdr)
         .dst = *dst,
         .oif = hdr->rtm_index,
         .pflen = pflen,
-#    ifdef __FreeBSD__
+#    if defined(__FreeBSD__) || defined(__APPLE__)
         .table = 0,
 #    else
         .table = hdr->rtm_tableid,
 #    endif
         .owned = (hdr->rtm_flags & RTF_PROTO3) != 0,
+        .onlink = (hdr->rtm_flags & RTF_GATEWAY) == 0,
     };
 
     if (hdr->rtm_type == RTM_GET || hdr->rtm_type == RTM_ADD) {
@@ -334,21 +380,29 @@ static void ndL_handle_rt(struct rt_msghdr *hdr)
     }
 }
 
-static void ndL_handle_ifa(struct ifa_msghdr *hdr)
+static void ndL_handle_ifa(struct ifa_msghdr *hdr, size_t msglen)
 {
-    struct sockaddr *rtas[RTAX_MAX];
-    ndL_get_rtas(hdr->ifam_addrs, (struct sockaddr *)(hdr + 1), rtas);
+    if (msglen < sizeof(struct ifa_msghdr))
+        return;
 
-    if (!rtas[RTAX_IFA] || rtas[RTAX_IFA]->sa_family != AF_INET6) {
+    struct sockaddr *rtas[RTAX_MAX] = { 0 };
+    ndL_get_rtas(hdr->ifam_addrs, (struct sockaddr *)(hdr + 1), (const uint8_t *)hdr + msglen, rtas);
+
+    if (!rtas[RTAX_IFA] || rtas[RTAX_IFA]->sa_family != AF_INET6 ||
+        rtas[RTAX_IFA]->sa_len < sizeof(struct sockaddr_in6)) {
         return;
     }
 
     nd_addr_t *ifa = (nd_addr_t *)&((struct sockaddr_in6 *)rtas[RTAX_IFA])->sin6_addr;
     unsigned pflen = 0;
 
-    if (rtas[RTAX_NETMASK]) {
-        nd_addr_t *netmask = (nd_addr_t *)&((struct sockaddr_in6 *)rtas[RTAX_NETMASK])->sin6_addr;
-        pflen = nd_mask_to_pflen(netmask);
+    if (rtas[RTAX_NETMASK] && rtas[RTAX_NETMASK]->sa_len > offsetof(struct sockaddr_in6, sin6_addr)) {
+        struct sockaddr_in6 mask_sa = { 0 };
+        size_t copy_len = rtas[RTAX_NETMASK]->sa_len;
+        if (copy_len > sizeof(mask_sa))
+            copy_len = sizeof(mask_sa);
+        memcpy(&mask_sa, rtas[RTAX_NETMASK], copy_len);
+        pflen = nd_mask_to_pflen((nd_addr_t *)&mask_sa.sin6_addr);
     }
 
     if (hdr->ifam_type == RTM_NEWADDR) {
@@ -366,24 +420,26 @@ typedef struct {
 
 static void ndL_handle(void *buf, size_t buflen)
 {
-    for (size_t i = 0; i < buflen;) {
-        ndL_msghdr_t *hdr = (ndL_msghdr_t *)(buf + i);
-        i += hdr->msglen;
+    for (size_t i = 0; i + sizeof(ndL_msghdr_t) <= buflen;) {
+        ndL_msghdr_t *hdr = (ndL_msghdr_t *)((uint8_t *)buf + i);
+        size_t msglen = hdr->msglen;
 
-        if (i > buflen) {
+        if (msglen < sizeof(ndL_msghdr_t) || msglen > buflen - i) {
             break;
         }
+
+        i += msglen;
 
         switch (hdr->type) {
         case RTM_ADD:
         case RTM_GET:
         case RTM_DELETE:
-            ndL_handle_rt((struct rt_msghdr *)hdr);
+            ndL_handle_rt((struct rt_msghdr *)hdr, msglen);
             break;
 
         case RTM_NEWADDR:
         case RTM_DELADDR:
-            ndL_handle_ifa((struct ifa_msghdr *)hdr);
+            ndL_handle_ifa((struct ifa_msghdr *)hdr, msglen);
             break;
         }
     }
@@ -540,6 +596,31 @@ nd_rt_route_t *nd_rt_find_route(const nd_addr_t *addr, unsigned table)
     return NULL;
 }
 
+bool nd_rt_is_onlink(unsigned ifindex, const nd_addr_t *addr)
+{
+    /* Reject packets claiming our own local interface address. */
+    ND_LL_FOREACH (ndL_addrs, rt_addr, next) {
+        if (rt_addr->iif == ifindex && nd_addr_eq(&rt_addr->addr, addr))
+            return false;
+    }
+
+    /* Accept addresses within an assigned subnet prefix on this interface. */
+    ND_LL_FOREACH (ndL_addrs, rt_addr, next) {
+        if (rt_addr->iif == ifindex && rt_addr->pflen > 0 && rt_addr->pflen < 128 &&
+            nd_addr_match(&rt_addr->addr, addr, rt_addr->pflen))
+            return true;
+    }
+
+    /* Accept addresses covered by a direct (non-gateway, non-default, non-owned) on-link route on this interface. */
+    ND_LL_FOREACH (ndL_routes, route, next) {
+        if (route->oif == ifindex && route->onlink && !route->owned && route->pflen > 0 && route->pflen <= 128 &&
+            nd_addr_match(&route->dst, addr, route->pflen))
+            return true;
+    }
+
+    return false;
+}
+
 bool nd_rt_add_route(nd_addr_t *dst, unsigned pflen, unsigned oif, unsigned table)
 {
 #ifdef __linux__
@@ -579,8 +660,8 @@ bool nd_rt_add_route(nd_addr_t *dst, unsigned pflen, unsigned oif, unsigned tabl
     struct {
         struct rt_msghdr hdr;
         struct sockaddr_in6 dst;
-        struct sockaddr_dl dl __aligned(sizeof(u_long));
-        struct sockaddr_in6 mask __aligned(sizeof(u_long));
+        struct sockaddr_dl dl ND_ALIGNED(sizeof(u_long));
+        struct sockaddr_in6 mask ND_ALIGNED(sizeof(u_long));
     } msg = {
         .hdr.rtm_type = RTM_ADD,
         .hdr.rtm_version = RTM_VERSION,
@@ -589,8 +670,8 @@ bool nd_rt_add_route(nd_addr_t *dst, unsigned pflen, unsigned oif, unsigned tabl
         .hdr.rtm_msglen = sizeof(msg),
         .hdr.rtm_addrs = RTA_DST | RTA_GATEWAY | RTA_NETMASK,
         .hdr.rtm_index = oif,
-#    ifndef __FreeBSD__
-        msg.hdr->rtm_tableid = table,
+#    if !defined(__FreeBSD__) && !defined(__APPLE__)
+        .hdr.rtm_tableid = table,
 #    endif
         .dst.sin6_family = AF_INET6,
         .dst.sin6_len = sizeof(msg.dst),
@@ -639,14 +720,14 @@ bool nd_rt_remove_route(nd_addr_t *dst, unsigned pflen, unsigned table)
     struct __attribute__((packed)) {
         struct rt_msghdr hdr;
         struct sockaddr_in6 dst;
-        struct sockaddr_in6 mask __aligned(sizeof(u_long));
+        struct sockaddr_in6 mask ND_ALIGNED(sizeof(u_long));
     } req = {
         .hdr.rtm_type = RTM_DELETE,
         .hdr.rtm_version = RTM_VERSION,
         .hdr.rtm_pid = getpid(),
         .hdr.rtm_msglen = sizeof(req),
         .hdr.rtm_addrs = RTA_DST | RTA_NETMASK,
-#    ifndef __FreeBSD__
+#    if !defined(__FreeBSD__) && !defined(__APPLE__)
         .hdr.rtm_tableid = table,
 #    endif
         .dst.sin6_family = AF_INET6,

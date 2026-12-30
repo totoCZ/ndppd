@@ -29,6 +29,7 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifdef __linux__
@@ -45,6 +46,19 @@ extern bool nd_iface_no_restore_flags;
 
 long nd_current_time;
 bool nd_daemonized;
+
+static volatile sig_atomic_t ndL_running = 1;
+
+static long ndL_monotonic_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+        return (long)ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (long)tv.tv_sec * 1000L + tv.tv_usec / 1000L;
+}
 
 bool nd_opt_daemonize;
 char *nd_opt_config_path;
@@ -143,7 +157,7 @@ static void ndL_exit()
 
 static void ndL_sig_exit(__attribute__((unused)) int sig)
 {
-    exit(0);
+    ndL_running = 0;
 }
 
 #ifdef __linux__
@@ -173,8 +187,12 @@ __attribute__((unused)) static bool ndL_netns(const char *name)
 int main(int argc, char *argv[])
 {
     atexit(ndL_exit);
-    signal(SIGINT, ndL_sig_exit);
-    signal(SIGTERM, ndL_sig_exit);
+
+    struct sigaction sa = { 0 };
+    sa.sa_handler = ndL_sig_exit;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
 
 #ifdef __linux__
     char *netns = NULL;
@@ -230,9 +248,7 @@ int main(int argc, char *argv[])
         }
     }
 
-    struct timeval t1;
-    gettimeofday(&t1, 0);
-    nd_current_time = t1.tv_sec * 1000 + t1.tv_usec / 1000;
+    nd_current_time = ndL_monotonic_ms();
 
     nd_log_info("ndppd " NDPPD_VERSION);
 
@@ -266,12 +282,14 @@ int main(int argc, char *argv[])
     if (nd_opt_daemonize && !ndL_daemonize())
         return -1;
 
+    nd_log_info("Ready (pid %d)", getpid());
+
     nd_rt_query_routes();
     bool querying_routes = true;
 
     long last_session_update = 0;
 
-    for (;;) {
+    while (ndL_running) {
         if (nd_current_time >= nd_rt_dump_timeout)
             nd_rt_dump_timeout = 0;
 
@@ -291,9 +309,10 @@ int main(int argc, char *argv[])
             break;
         }
 
-        gettimeofday(&t1, 0);
-        nd_current_time = t1.tv_sec * 1000 + t1.tv_usec / 1000;
+        nd_current_time = ndL_monotonic_ms();
     }
+
+    nd_log_info("Shutting down");
 
     return 0;
 }

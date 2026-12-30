@@ -23,8 +23,12 @@
 #    define NDPPD_CHUNK_ALLOC_SIZE 16384
 #endif
 
+#ifndef NDPPD_MAX_CHUNK_SIZE
+#    define NDPPD_MAX_CHUNK_SIZE (1024U * 1024U)
+#endif
+
 #ifndef NDPPD_MAX_ALLOC
-#    define NDPPD_MAX_ALLOC 128
+#    define NDPPD_MAX_ALLOC 256
 #endif
 
 #include "ndppd.h"
@@ -49,13 +53,23 @@ static ndL_obj_t *ndL_free_objects[NDPPD_MAX_ALLOC >> 3];
 char *nd_strdup(const char *str)
 {
     size_t len = strlen(str);
+    if (len + 1 > NDPPD_MAX_ALLOC) {
+        char *buf = (char *)malloc(len + 1);
+        if (!buf)
+            abort();
+        memcpy(buf, str, len + 1);
+        return buf;
+    }
     char *buf = (char *)nd_alloc(len + 1);
-    strcpy(buf, str);
+    memcpy(buf, str, len + 1);
     return buf;
 }
 
 void nd_free(void *ptr, size_t size)
 {
+    if (!ptr)
+        return;
+
     if (size == 0 || size > NDPPD_MAX_ALLOC)
         abort();
 
@@ -73,13 +87,13 @@ void *nd_alloc(size_t size)
     /* To keep everything properly aligned, we'll make sure it's multiple of 8. */
     size = (size + 7U) & ~7U;
 
-    /* See if we can reuse an object. */
+    /* See if we can reuse an object in O(1). */
 
     unsigned int bucket = (size >> 3) - 1;
     ndL_obj_t *obj = ndL_free_objects[bucket];
 
     if (obj) {
-        ND_LL_DELETE(ndL_free_objects[bucket], obj, next);
+        ndL_free_objects[bucket] = obj->next;
         return obj;
     }
 
@@ -87,7 +101,7 @@ void *nd_alloc(size_t size)
 
     for (ndL_chunk_t *chunk = ndL_chunks; chunk; chunk = chunk->next) {
         if (chunk->free >= size) {
-            void *ptr = (void *)chunk + chunk->size - chunk->free;
+            void *ptr = (uint8_t *)chunk + chunk->size - chunk->free;
             chunk->free -= size;
             return ptr;
         }
@@ -107,9 +121,13 @@ void *nd_alloc(size_t size)
 
     ndL_chunks = chunk;
 
-    ndL_alloc_size *= 2;
+    if (ndL_alloc_size < NDPPD_MAX_CHUNK_SIZE) {
+        ndL_alloc_size *= 2;
+        if (ndL_alloc_size > NDPPD_MAX_CHUNK_SIZE)
+            ndL_alloc_size = NDPPD_MAX_CHUNK_SIZE;
+    }
 
-    void *ptr = (void *)chunk + chunk->size - chunk->free;
+    void *ptr = (uint8_t *)chunk + chunk->size - chunk->free;
     chunk->free -= size;
     return ptr;
 }

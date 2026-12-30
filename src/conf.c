@@ -269,21 +269,32 @@ static bool ndL_accept_name(ndL_state_t *state, char *str, size_t size)
     static const char *valid = "$-_.";
     ndL_state_t tmp = *state;
 
-    while (size > 0 && tmp.offset < tmp.length) {
+    if (size == 0)
+        return false;
+
+    while (size > 1 && tmp.offset < tmp.length) {
         char c = tmp.data[tmp.offset];
 
-        if ((tmp.offset == state->offset && !isalpha(c)) ||
-            (tmp.offset > state->offset && !isalnum(c) && !strchr(valid, c))) {
+        if ((tmp.offset == state->offset && !isalpha((unsigned char)c)) ||
+            (tmp.offset > state->offset && !isalnum((unsigned char)c) && !strchr(valid, c))) {
             break;
         }
 
         *str++ = c;
+        size--;
         tmp.offset++;
         tmp.column++;
     }
 
-    if (!size || tmp.offset == state->offset)
+    if (tmp.offset == state->offset)
         return false;
+
+    /* Reject truncated tokens rather than silently clipping them. */
+    if (tmp.offset < tmp.length) {
+        char c = tmp.data[tmp.offset];
+        if (isalnum((unsigned char)c) || strchr(valid, c))
+            return false;
+    }
 
     *str = 0;
     *state = tmp;
@@ -414,8 +425,6 @@ static bool ndL_parse_block(ndL_state_t *state, int scope, void *ptr)
         return false;
     }
 
-    uint32_t bits = 0;
-
     for (;;) {
         ndL_skip(state);
 
@@ -457,46 +466,47 @@ static bool ndL_parse_block(ndL_state_t *state, int scope, void *ptr)
             if (strcmp(key, ndL_cfinfo_table[i].key) != 0)
                 continue;
 
-            bits |= 1 << i;
             found = true;
 
             const ndL_cfinfo_t *t = &ndL_cfinfo_table[i];
             const ndL_state_t state_before_value = *state;
+
+            void *field = ptr ? (void *)((uint8_t *)ptr + t->offset) : (void *)t->offset;
 
             switch (t->type) {
             case NDL_NONE:
                 break;
 
             case NDL_BOOL:
-                if (!ndL_accept_bool(state, (bool *)(ptr + t->offset))) {
+                if (!ndL_accept_bool(state, (bool *)field)) {
                     ndL_error(&state_before_value, "Expected boolean value");
                     return false;
                 }
                 break;
 
             case NDL_INT:
-                if (!ndL_accept_int(state, (int *)(ptr + t->offset), t->min, t->max)) {
+                if (!ndL_accept_int(state, (int *)field, t->min, t->max)) {
                     ndL_error(&state_before_value, "Expected an integer");
                     return false;
                 }
                 break;
 
             case NDL_ADDR:
-                if (!ndL_accept_addr(state, (nd_addr_t *)(ptr + t->offset))) {
+                if (!ndL_accept_addr(state, (nd_addr_t *)field)) {
                     ndL_error(&state_before_value, "Expected an IPv6 address");
                     return false;
                 }
                 break;
 
             case NDL_NAME:
-                if (!ndL_accept_name(state, (char *)(ptr + t->offset), t->max)) {
+                if (!ndL_accept_name(state, (char *)field, t->max)) {
                     ndL_error(&state_before_value, "Expected identifier");
                     return false;
                 }
                 break;
 
             case NDL_LLADDR:
-                if (!ndL_accept_lladdr(state, (nd_lladdr_t *)(ptr + t->offset))) {
+                if (!ndL_accept_lladdr(state, (nd_lladdr_t *)field)) {
                     ndL_error(&state_before_value, "Expected a link-layer address");
                     return false;
                 }
@@ -531,7 +541,7 @@ bool nd_conf_load(const char *path)
 
     if (fp == NULL) {
         nd_log_error("Failed to load configuration: %s", strerror(errno));
-        return NULL;
+        return false;
     }
 
     struct stat stat;
@@ -539,7 +549,7 @@ bool nd_conf_load(const char *path)
     if (fstat(fileno(fp), &stat) < 0) {
         nd_log_error("Failed to determine size: %s", strerror(errno));
         fclose(fp);
-        return NULL;
+        return false;
     }
 
     char *buf = (char *)malloc(stat.st_size);
@@ -547,7 +557,7 @@ bool nd_conf_load(const char *path)
     if (buf == NULL) {
         nd_log_error("Failed to allocate buffer: %s", strerror(errno));
         fclose(fp);
-        return NULL;
+        return false;
     }
 
     bool result = false;

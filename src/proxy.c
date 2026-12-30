@@ -16,6 +16,7 @@
  * You should have received a copy of the GNU General Public License
  * along with ndppd.  If not, see <https://www.gnu.org/licenses/>.
  */
+#include <stdio.h>
 #include <string.h>
 
 #include "ndppd.h"
@@ -44,7 +45,7 @@ nd_proxy_t *nd_proxy_create(const char *ifname)
     proxy = ND_NEW(nd_proxy_t);
 
     *proxy = (nd_proxy_t){ 0 };
-    strcpy(proxy->ifname, ifname);
+    snprintf(proxy->ifname, sizeof(proxy->ifname), "%s", ifname);
 
     ND_LL_PREPEND(ndL_proxies, proxy, next);
 
@@ -71,6 +72,8 @@ void nd_proxy_handle_ns(nd_proxy_t *proxy, const nd_addr_t *src, const nd_addr_t
         }
 
         session = nd_session_create(rule, tgt);
+        if (!session)
+            return;
     }
 
     nd_session_handle_ns(session, src, src_ll);

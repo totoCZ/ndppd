@@ -32,10 +32,19 @@ extern bool nd_conf_keepalive;
 #    define NDPPD_SESSION_BUCKETS 64
 #endif
 
+#ifndef NDPPD_MAX_SESSIONS
+#    define NDPPD_MAX_SESSIONS 4096
+#endif
+
+#ifndef NDPPD_MAX_SUBS_PER_SESSION
+#    define NDPPD_MAX_SUBS_PER_SESSION 16
+#endif
+
 #define NDL_BUCKET(a) (nd_addr_hash(a) % NDPPD_SESSION_BUCKETS)
 
 static nd_session_t *ndL_sessions[NDPPD_SESSION_BUCKETS];
 static nd_session_t *ndL_sessions_r[NDPPD_SESSION_BUCKETS];
+static size_t ndL_session_count;
 
 static void ndL_up(nd_session_t *session)
 {
@@ -51,6 +60,25 @@ static void ndL_down(nd_session_t *session)
         nd_rt_remove_route(&session->tgt, 128, session->rule->table);
         session->autowired = false;
     }
+}
+
+static void ndL_session_destroy(nd_session_t *session)
+{
+    ndL_down(session);
+
+    if (session->iface)
+        nd_iface_close(session->iface);
+
+    ND_LL_FOREACH_S (session->subs, sub, tmp, next)
+        ND_DELETE(sub);
+
+    ND_LL_DELETE(ndL_sessions[NDL_BUCKET(&session->tgt)], session, next);
+    ND_LL_DELETE(ndL_sessions_r[NDL_BUCKET(&session->tgt_r)], session, next_r);
+
+    if (ndL_session_count > 0)
+        ndL_session_count--;
+
+    ND_DELETE(session);
 }
 
 void nd_session_handle_ns(nd_session_t *session, const nd_addr_t *src, const nd_lladdr_t *src_ll)
@@ -81,14 +109,27 @@ void nd_session_handle_ns(nd_session_t *session, const nd_addr_t *src, const nd_
         return;
     }
 
-    nd_sub_t *sub;
-    ND_LL_SEARCH(session->subs, sub, next, nd_addr_eq(&sub->addr, src) && nd_lladdr_eq(&sub->lladdr, src_ll));
+    nd_sub_t *sub = NULL;
+    size_t sub_count = 0;
+    ND_LL_FOREACH (session->subs, cur, next) {
+        if (nd_addr_eq(&cur->addr, src) && nd_lladdr_eq(&cur->lladdr, src_ll)) {
+            sub = cur;
+            break;
+        }
+        sub_count++;
+    }
 
     if (!sub) {
-        sub = ND_NEW(nd_sub_t);
-        sub->addr = *src;
-        sub->lladdr = *src_ll;
-        ND_LL_PREPEND(session->subs, sub, next);
+        if (sub_count < NDPPD_MAX_SUBS_PER_SESSION) {
+            sub = ND_NEW(nd_sub_t);
+            sub->addr = *src;
+            sub->lladdr = *src_ll;
+            ND_LL_PREPEND(session->subs, sub, next);
+        } else {
+            nd_log_debug("session %s %s: subscriber limit (%d) reached, not queueing %s",
+                         session->rule->proxy->ifname, nd_ntoa(&session->tgt),
+                         NDPPD_MAX_SUBS_PER_SESSION, nd_ntoa(src));
+        }
     }
 
     /* INVALID with no iface: route was missing at session creation. Re-check now — if the
@@ -147,6 +188,12 @@ void nd_session_handle_na(nd_session_t *session)
 
 nd_session_t *nd_session_create(nd_rule_t *rule, const nd_addr_t *tgt)
 {
+    if (ndL_session_count >= NDPPD_MAX_SESSIONS) {
+        nd_log_debug("proxy %s: session limit (%d) reached, drop NS for %s",
+                     rule->proxy->ifname, NDPPD_MAX_SESSIONS, nd_ntoa(tgt));
+        return NULL;
+    }
+
     nd_session_t *session = ND_NEW(nd_session_t);
 
     *session = (nd_session_t){
@@ -159,6 +206,7 @@ nd_session_t *nd_session_create(nd_rule_t *rule, const nd_addr_t *tgt)
 
     ND_LL_PREPEND(ndL_sessions[NDL_BUCKET(&session->tgt)], session, next);
     ND_LL_PREPEND(ndL_sessions_r[NDL_BUCKET(&session->tgt_r)], session, next_r);
+    ndL_session_count++;
 
     if (rule->mode == ND_MODE_AUTO) {
         nd_rt_route_t *route = nd_rt_find_route(tgt, rule->table);
@@ -187,6 +235,12 @@ void nd_session_update(nd_session_t *session)
 {
     switch (session->state) {
     case ND_STATE_INCOMPLETE:
+        if (!session->iface) {
+            session->state = ND_STATE_INVALID;
+            session->state_time = nd_current_time;
+            break;
+        }
+
         if (nd_current_time - session->ons_time < nd_conf_retrans_time)
             break;
 
@@ -206,26 +260,28 @@ void nd_session_update(nd_session_t *session)
         if (nd_current_time - session->state_time < nd_conf_invalid_ttl)
             break;
 
-        ndL_down(session);
-
-        if (session->iface)
-            nd_iface_close(session->iface);
-
-        ND_LL_FOREACH_S (session->subs, sub, tmp, next)
-            ND_DELETE(sub);
-
-        ND_LL_DELETE(ndL_sessions[NDL_BUCKET(&session->tgt)], session, next);
-        ND_LL_DELETE(ndL_sessions_r[NDL_BUCKET(&session->tgt_r)], session, next_r);
-
         nd_log_debug("session [%s] %s INVALID -> (deleted)", //
                      session->rule->proxy->ifname, nd_ntoa(&session->tgt));
 
-        ND_DELETE(session);
+        ndL_session_destroy(session);
         break;
 
     case ND_STATE_VALID:
         if (nd_current_time - session->state_time < nd_conf_valid_ttl)
             break;
+
+        /* Static rules have no downstream interface to probe. Keep active static sessions
+         * VALID and evict idle ones directly (avoiding a NULL iface dereference or INVALID blackhole). */
+        if (!session->iface) {
+            if (nd_current_time - session->ins_time >= nd_conf_valid_ttl) {
+                nd_log_debug("session [%s] %s VALID (static idle) -> (deleted)", //
+                             session->rule->proxy->ifname, nd_ntoa(&session->tgt));
+                ndL_session_destroy(session);
+            } else {
+                session->state_time = nd_current_time;
+            }
+            break;
+        }
 
         session->state = ND_STATE_STALE;
         session->state_time = nd_current_time;
@@ -244,7 +300,7 @@ void nd_session_update(nd_session_t *session)
         break;
 
     case ND_STATE_STALE:
-        if (nd_current_time - session->state_time >= nd_conf_stale_ttl) {
+        if (nd_current_time - session->state_time >= nd_conf_stale_ttl || !session->iface) {
             session->state = ND_STATE_INVALID;
             session->state_time = nd_current_time;
 
@@ -259,11 +315,11 @@ void nd_session_update(nd_session_t *session)
 
             int shift = session->ons_count / 3;
             if (shift > 20)
-                shift = 20; /* cap: 2^20 * retrans_time avoids int overflow */
+                shift = 20; /* cap: 2^20 * retrans_time avoids overflow */
             long time = session->ons_count && nd_conf_retrans_limit > 0 &&
                                 !(session->ons_count % nd_conf_retrans_limit)
-                            ? ((1 << shift) * nd_conf_retrans_time)
-                            : nd_conf_retrans_time;
+                            ? ((1L << shift) * (long)nd_conf_retrans_time)
+                            : (long)nd_conf_retrans_time;
 
             if (nd_current_time - session->ons_time < time)
                 break;

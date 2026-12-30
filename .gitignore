@@ -2,3 +2,5 @@
 cmake-build-*
 ndppd.conf
 build
+tests/test_security
+*.dSYM

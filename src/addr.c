@@ -17,6 +17,7 @@
  * along with ndppd.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include <arpa/inet.h>
+#include <stdio.h>
 #include <string.h>
 
 #ifdef __linux__
@@ -32,10 +33,15 @@
 
 const char *nd_ntoa(const nd_addr_t *addr)
 {
-    static int index;
+    static unsigned int index;
     static char buf[3][64];
 
-    return addr ? inet_ntop(AF_INET6, addr, buf[index++ % 3], 64) : "(null)";
+    if (!addr)
+        return "(null)";
+
+    unsigned int slot = index;
+    index = (index + 1U) % 3U;
+    return inet_ntop(AF_INET6, addr, buf[slot], sizeof(buf[slot]));
 }
 
 bool nd_addr_is_multicast(const nd_addr_t *addr)
@@ -163,12 +169,45 @@ bool nd_addr_is_unspecified(const nd_addr_t *addr)
     return addr->u32[0] == 0 && addr->u32[1] == 0 && addr->u32[2] == 0 && addr->u32[3] == 0;
 }
 
+bool nd_addr_is_linklocal(const nd_addr_t *addr)
+{
+    return addr->u8[0] == 0xfe && (addr->u8[1] & 0xc0) == 0x80;
+}
+
+bool nd_addr_is_loopback(const nd_addr_t *addr)
+{
+    static const uint8_t lo[16] = { [15] = 1 };
+    return memcmp(addr->u8, lo, sizeof(lo)) == 0;
+}
+
+bool nd_addr_is_v4mapped(const nd_addr_t *addr)
+{
+    static const uint8_t prefix[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
+    return memcmp(addr->u8, prefix, sizeof(prefix)) == 0;
+}
+
+bool nd_addr_is_solicited_node(const nd_addr_t *addr, const nd_addr_t *tgt)
+{
+    static const uint8_t prefix[13] = { 0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0xff };
+    return memcmp(addr->u8, prefix, sizeof(prefix)) == 0 &&
+           addr->u8[13] == tgt->u8[13] &&
+           addr->u8[14] == tgt->u8[14] &&
+           addr->u8[15] == tgt->u8[15];
+}
+
 const char *nd_ll_ntoa(const nd_lladdr_t *addr)
 {
-    static int index;
+    static unsigned int index;
     static char buf[3][64];
 
-    return addr ? ether_ntoa_r((struct ether_addr *)addr, buf[index++ % 3]) : "(null)";
+    if (!addr)
+        return "(null)";
+
+    unsigned int slot = index;
+    index = (index + 1U) % 3U;
+    snprintf(buf[slot], sizeof(buf[slot]), "%02x:%02x:%02x:%02x:%02x:%02x",
+             addr->u8[0], addr->u8[1], addr->u8[2], addr->u8[3], addr->u8[4], addr->u8[5]);
+    return buf[slot];
 }
 
 bool nd_lladdr_eq(const nd_lladdr_t *first, const nd_lladdr_t *second)
@@ -179,4 +218,9 @@ bool nd_lladdr_eq(const nd_lladdr_t *first, const nd_lladdr_t *second)
 bool nd_lladdr_is_unspecified(const nd_lladdr_t *lladdr)
 {
     return !lladdr->u8[0] && !lladdr->u8[1] && !lladdr->u8[2] && !lladdr->u8[3] && !lladdr->u8[4] && !lladdr->u8[5];
+}
+
+bool nd_lladdr_is_multicast(const nd_lladdr_t *lladdr)
+{
+    return (lladdr->u8[0] & 0x01) != 0;
 }

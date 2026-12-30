@@ -43,7 +43,7 @@
 static nd_io_t *ndL_first_io;
 
 #ifndef NDPPD_NO_USE_EPOLL
-static int ndL_epoll_fd;
+static int ndL_epoll_fd = -1;
 #else
 #    ifndef NDPPD_STATIC_POLLFDS_SIZE
 #        define NDPPD_STATIC_POLLFDS_SIZE 8
@@ -64,15 +64,22 @@ static void ndL_refresh_pollfds()
     if (count > ndL_pollfds_size) {
         int new_pollfds_size = count * 2;
 
-        ndL_pollfds = (struct pollfd *)realloc(ndL_pollfds == ndL_static_pollfds ? NULL : ndL_pollfds,
-                                               new_pollfds_size * sizeof(struct pollfd));
+        struct pollfd *new_fds = (struct pollfd *)realloc(ndL_pollfds == ndL_static_pollfds ? NULL : ndL_pollfds,
+                                                          (size_t)new_pollfds_size * sizeof(struct pollfd));
+        if (!new_fds) {
+            nd_log_error("Failed to allocate pollfd array");
+            return;
+        }
 
+        ndL_pollfds = new_fds;
         ndL_pollfds_size = new_pollfds_size;
     }
 
     int index = 0;
 
     ND_LL_FOREACH (ndL_first_io, io, next) {
+        if (index >= ndL_pollfds_size)
+            break;
         ndL_pollfds[index++] = (struct pollfd){ .fd = io->fd, .events = POLLIN };
     }
 
@@ -87,13 +94,13 @@ static nd_io_t *ndL_create(int fd)
     if (flags == -1) {
         nd_log_error("Could not read flags: %s", strerror(errno));
         close(fd);
-        return false;
+        return NULL;
     }
 
     if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) == -1) {
         nd_log_error("Could not set flags: %s", strerror(errno));
         close(fd);
-        return false;
+        return NULL;
     }
 
     nd_io_t *io = ND_NEW(nd_io_t);
@@ -103,8 +110,9 @@ static nd_io_t *ndL_create(int fd)
     ND_LL_PREPEND(ndL_first_io, io, next);
 
 #ifndef NDPPD_NO_USE_EPOLL
-    if (ndL_epoll_fd <= 0 && (ndL_epoll_fd = epoll_create(1)) < 0) {
+    if (ndL_epoll_fd < 0 && (ndL_epoll_fd = epoll_create(1)) < 0) {
         nd_log_error("epoll_create() failed: %s", strerror(errno));
+        nd_io_close(io);
         return NULL;
     }
 
@@ -112,6 +120,7 @@ static nd_io_t *ndL_create(int fd)
 
     if (epoll_ctl(ndL_epoll_fd, EPOLL_CTL_ADD, io->fd, &event) < 0) {
         nd_log_error("epoll_ctl() failed: %s", strerror(errno));
+        nd_io_close(io);
         return NULL;
     }
 #else
@@ -146,11 +155,14 @@ nd_io_t *nd_io_open(const char *file, int oflag)
 
 void nd_io_close(nd_io_t *io)
 {
-    close(io->fd);
-
-#ifdef NDPPD_NO_USE_EPOLL
+#ifndef NDPPD_NO_USE_EPOLL
+    if (ndL_epoll_fd >= 0)
+        epoll_ctl(ndL_epoll_fd, EPOLL_CTL_DEL, io->fd, NULL);
+#else
     ndL_dirty = true;
 #endif
+
+    close(io->fd);
 
     ND_LL_DELETE(ndL_first_io, io, next);
     ND_DELETE(io);
@@ -234,6 +246,8 @@ bool nd_io_poll()
     int count = epoll_wait(ndL_epoll_fd, events, 8, 250);
 
     if (count < 0) {
+        if (errno == EINTR)
+            return true;
         nd_log_error("epoll() failed: %s", strerror(errno));
         return false;
     }
@@ -252,8 +266,11 @@ bool nd_io_poll()
 
     int len = poll(ndL_pollfds, ndL_pollfds_count, 250);
 
-    if (len < 0)
+    if (len < 0) {
+        if (errno == EINTR)
+            return true;
         return false;
+    }
 
     if (len == 0)
         return true;
@@ -282,9 +299,9 @@ void nd_io_cleanup()
         nd_io_close(sio);
 
 #ifndef NDPPD_NO_USE_EPOLL
-    if (ndL_epoll_fd > 0) {
+    if (ndL_epoll_fd >= 0) {
         close(ndL_epoll_fd);
-        ndL_epoll_fd = 0;
+        ndL_epoll_fd = -1;
     }
 #endif
 }
