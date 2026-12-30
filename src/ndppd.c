@@ -94,6 +94,8 @@ static bool ndL_daemonize()
         return false;
     }
 
+    fflush(NULL);
+
     pid_t pid = fork();
 
     if (pid < 0) {
@@ -111,10 +113,10 @@ static bool ndL_daemonize()
             nd_log_error("Failed to write PID file: write(): %s", strerror(errno));
         }
 
-        /* The child daemon owns the packet socket. Tell the atexit cleanup not to remove
-         * interface memberships (PROMISC) from the shared socket — the child still needs them. */
-        nd_iface_no_restore_flags = true;
-        exit(0);
+        /* Exit without running atexit handlers (ndL_exit): the child daemon now owns the
+         * shared epoll instance, packet socket (and PROMISC memberships), and netlink socket.
+         * Running epoll_ctl(EPOLL_CTL_DEL) or PACKET_DROP_MEMBERSHIP here would break the child. */
+        _exit(0);
     }
 
     umask(0);
