@@ -1,0 +1,43 @@
+policy_module(ndppd, 1.0.1)
+
+########################################
+#
+# Declarations
+#
+
+type ndppd_t;
+type ndppd_exec_t;
+init_daemon_domain(ndppd_t, ndppd_exec_t)
+
+type ndppd_var_run_t;
+files_pid_file(ndppd_var_run_t)
+
+########################################
+#
+# ndppd local policy
+#
+allow ndppd_t self:capability { net_raw };
+allow ndppd_t self:process { fork };
+allow ndppd_t self:fifo_file rw_fifo_file_perms;
+allow ndppd_t self:unix_stream_socket create_stream_socket_perms;
+allow ndppd_t self:packet_socket { create ioctl read sendto setopt write };
+allow ndppd_t self:netlink_route_socket { bind create getattr nlmsg_read read write };
+
+manage_dirs_pattern(ndppd_t, ndppd_var_run_t, ndppd_var_run_t)
+manage_files_pattern(ndppd_t, ndppd_var_run_t, ndppd_var_run_t)
+manage_lnk_files_pattern(ndppd_t, ndppd_var_run_t, ndppd_var_run_t)
+files_pid_filetrans(ndppd_t, ndppd_var_run_t, { dir file lnk_file })
+
+domain_use_interactive_fds(ndppd_t)
+
+files_read_etc_files(ndppd_t)
+
+logging_send_syslog_msg(ndppd_t)
+
+miscfiles_read_localization(ndppd_t)
+
+# Allow systemd transition with NoNewPrivileges=true
+gen_require(`
+	type init_t;
+')
+allow init_t ndppd_t:process2 nnp_transition;
