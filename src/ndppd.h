@@ -366,6 +366,7 @@ ssize_t nd_io_recv(nd_io_t *io, struct sockaddr *addr, size_t addrlen, void *msg
 bool nd_io_poll();
 ssize_t nd_io_read(nd_io_t *io, void *buf, size_t count);
 ssize_t nd_io_write(nd_io_t *io, void *buf, size_t count);
+void nd_io_cleanup();
 
 /*
  * log.h

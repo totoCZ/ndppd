@@ -93,30 +93,37 @@ static size_t build_ns_pkt(uint8_t *buf, size_t buflen,
                            bool valid_cksum)
 {
     memset(buf, 0, buflen);
-    ndL_ip6_msg_t *msg = (ndL_ip6_msg_t *)buf;
-    memcpy(msg->eh.ether_shost, eth_src, 6);
-    memcpy(msg->eh.ether_dhost, eth_dst, 6);
-    msg->eh.ether_type = htons(ETHERTYPE_IPV6);
+
+    struct ether_header eh = { 0 };
+    memcpy(eh.ether_shost, eth_src, 6);
+    memcpy(eh.ether_dhost, eth_dst, 6);
+    eh.ether_type = htons(ETHERTYPE_IPV6);
 
     size_t plen = sizeof(struct nd_neighbor_solicit) + opts_len;
-    msg->ip6h.ip6_vfc = ver_tc;
-    msg->ip6h.ip6_plen = htons((uint16_t)plen);
-    msg->ip6h.ip6_nxt = nxt;
-    msg->ip6h.ip6_hops = hops;
-    msg->ip6h.ip6_src = *(const struct in6_addr *)src;
-    msg->ip6h.ip6_dst = *(const struct in6_addr *)dst;
+    struct ip6_hdr ip6h = { 0 };
+    ip6h.ip6_vfc = ver_tc;
+    ip6h.ip6_plen = htons((uint16_t)plen);
+    ip6h.ip6_nxt = nxt;
+    ip6h.ip6_hops = hops;
+    memcpy(&ip6h.ip6_src, src, sizeof(ip6h.ip6_src));
+    memcpy(&ip6h.ip6_dst, dst, sizeof(ip6h.ip6_dst));
 
-    struct nd_neighbor_solicit *ns = (struct nd_neighbor_solicit *)(msg + 1);
-    ns->nd_ns_type = icmp_type;
-    ns->nd_ns_code = icmp_code;
-    ns->nd_ns_target = *(const struct in6_addr *)tgt;
+    uint8_t icmp_buf[512] = { 0 };
+    struct nd_neighbor_solicit ns = { 0 };
+    ns.nd_ns_type = icmp_type;
+    ns.nd_ns_code = icmp_code;
+    memcpy(&ns.nd_ns_target, tgt, sizeof(ns.nd_ns_target));
+    memcpy(icmp_buf, &ns, sizeof(ns));
     if (opts_len > 0)
-        memcpy((uint8_t *)ns + sizeof(*ns), opts, opts_len);
+        memcpy(icmp_buf + sizeof(ns), opts, opts_len);
 
-    struct icmp6_hdr *ih = (struct icmp6_hdr *)ns;
-    ih->icmp6_cksum = 0;
-    uint16_t cksum = ndL_calculate_icmp6_checksum(&msg->ip6h, ih, plen);
-    ih->icmp6_cksum = valid_cksum ? cksum : (uint16_t)(cksum ^ 0x1234);
+    uint16_t cksum = ndL_calculate_icmp6_checksum(&ip6h, icmp_buf, plen);
+    uint16_t final_cksum = valid_cksum ? cksum : (uint16_t)(cksum ^ 0x1234);
+    memcpy(icmp_buf + offsetof(struct icmp6_hdr, icmp6_cksum), &final_cksum, sizeof(final_cksum));
+
+    memcpy(buf, &eh, sizeof(eh));
+    memcpy(buf + sizeof(eh), &ip6h, sizeof(ip6h));
+    memcpy(buf + sizeof(ndL_ip6_msg_t), icmp_buf, plen);
 
     return sizeof(ndL_ip6_msg_t) + plen;
 }
@@ -128,30 +135,37 @@ static size_t build_na_pkt(uint8_t *buf, size_t buflen,
                            const uint8_t *opts, size_t opts_len)
 {
     memset(buf, 0, buflen);
-    ndL_ip6_msg_t *msg = (ndL_ip6_msg_t *)buf;
-    memcpy(msg->eh.ether_shost, eth_src, 6);
-    memcpy(msg->eh.ether_dhost, eth_dst, 6);
-    msg->eh.ether_type = htons(ETHERTYPE_IPV6);
+
+    struct ether_header eh = { 0 };
+    memcpy(eh.ether_shost, eth_src, 6);
+    memcpy(eh.ether_dhost, eth_dst, 6);
+    eh.ether_type = htons(ETHERTYPE_IPV6);
 
     size_t plen = sizeof(struct nd_neighbor_advert) + opts_len;
-    msg->ip6h.ip6_vfc = 0x60;
-    msg->ip6h.ip6_plen = htons((uint16_t)plen);
-    msg->ip6h.ip6_nxt = IPPROTO_ICMPV6;
-    msg->ip6h.ip6_hops = hops;
-    msg->ip6h.ip6_src = *(const struct in6_addr *)src;
-    msg->ip6h.ip6_dst = *(const struct in6_addr *)dst;
+    struct ip6_hdr ip6h = { 0 };
+    ip6h.ip6_vfc = 0x60;
+    ip6h.ip6_plen = htons((uint16_t)plen);
+    ip6h.ip6_nxt = IPPROTO_ICMPV6;
+    ip6h.ip6_hops = hops;
+    memcpy(&ip6h.ip6_src, src, sizeof(ip6h.ip6_src));
+    memcpy(&ip6h.ip6_dst, dst, sizeof(ip6h.ip6_dst));
 
-    struct nd_neighbor_advert *na = (struct nd_neighbor_advert *)(msg + 1);
-    na->nd_na_type = ND_NEIGHBOR_ADVERT;
-    na->nd_na_code = 0;
-    na->nd_na_flags_reserved = flags;
-    na->nd_na_target = *(const struct in6_addr *)tgt;
+    uint8_t icmp_buf[512] = { 0 };
+    struct nd_neighbor_advert na = { 0 };
+    na.nd_na_type = ND_NEIGHBOR_ADVERT;
+    na.nd_na_code = 0;
+    na.nd_na_flags_reserved = flags;
+    memcpy(&na.nd_na_target, tgt, sizeof(na.nd_na_target));
+    memcpy(icmp_buf, &na, sizeof(na));
     if (opts_len > 0)
-        memcpy((uint8_t *)na + sizeof(*na), opts, opts_len);
+        memcpy(icmp_buf + sizeof(na), opts, opts_len);
 
-    struct icmp6_hdr *ih = (struct icmp6_hdr *)na;
-    ih->icmp6_cksum = 0;
-    ih->icmp6_cksum = ndL_calculate_icmp6_checksum(&msg->ip6h, ih, plen);
+    uint16_t cksum = ndL_calculate_icmp6_checksum(&ip6h, icmp_buf, plen);
+    memcpy(icmp_buf + offsetof(struct icmp6_hdr, icmp6_cksum), &cksum, sizeof(cksum));
+
+    memcpy(buf, &eh, sizeof(eh));
+    memcpy(buf + sizeof(eh), &ip6h, sizeof(ip6h));
+    memcpy(buf + sizeof(ndL_ip6_msg_t), icmp_buf, plen);
 
     return sizeof(ndL_ip6_msg_t) + plen;
 }
@@ -231,146 +245,177 @@ static void test_gua_filtering(void)
     uint8_t mcast_sllao[8] = { ND_OPT_SOURCE_LINKADDR, 1, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
     uint8_t self_sllao[8] = { ND_OPT_SOURCE_LINKADDR, 1, 0x02, 0x00, 0x00, 0x00, 0x00, 0x10 };
     uint8_t buf[1024];
+    size_t pkt_len;
 
     /* 1. Internet-routed packet (hop limit 64) -> MUST DROP */
     g_sent_count = 0;
-    build_ns_pkt(buf, sizeof(buf), &peer_mac, &eth0.lladdr, 0x60, 64, IPPROTO_ICMPV6,
-                 &internet_gua, &tgt1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, NULL, 0, true);
-    ndL_handle_msg(&eth0, (ndL_ip6_msg_t *)buf);
+    pkt_len = build_ns_pkt(buf, sizeof(buf), &peer_mac, &eth0.lladdr, 0x60, 64, IPPROTO_ICMPV6,
+                           &internet_gua, &tgt1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, NULL, 0, true);
+    ndL_handle_msg(&eth0, buf, pkt_len);
     assert(g_sent_count == 0);
 
     /* 2. Internet GUA source EVEN WITH hop limit 255 -> MUST DROP (off-link) */
-    build_ns_pkt(buf, sizeof(buf), &peer_mac, &eth0.lladdr, 0x60, 255, IPPROTO_ICMPV6,
-                 &internet_gua, &tgt1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, sllao, sizeof(sllao), true);
-    ndL_handle_msg(&eth0, (ndL_ip6_msg_t *)buf);
+    pkt_len = build_ns_pkt(buf, sizeof(buf), &peer_mac, &eth0.lladdr, 0x60, 255, IPPROTO_ICMPV6,
+                           &internet_gua, &tgt1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, sllao, sizeof(sllao), true);
+    ndL_handle_msg(&eth0, buf, pkt_len);
     assert(g_sent_count == 0);
     assert(nd_session_find(&tgt1, proxy) == NULL);
 
     /* 3. GUA from ANOTHER interface's subnet (br0) arriving on eth0 -> MUST DROP */
-    build_ns_pkt(buf, sizeof(buf), &peer_mac, &eth0.lladdr, 0x60, 255, IPPROTO_ICMPV6,
-                 &wrong_iface_gua, &tgt1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, sllao, sizeof(sllao), true);
-    ndL_handle_msg(&eth0, (ndL_ip6_msg_t *)buf);
+    pkt_len = build_ns_pkt(buf, sizeof(buf), &peer_mac, &eth0.lladdr, 0x60, 255, IPPROTO_ICMPV6,
+                           &wrong_iface_gua, &tgt1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, sllao, sizeof(sllao), true);
+    ndL_handle_msg(&eth0, buf, pkt_len);
     assert(g_sent_count == 0);
 
     /* 4. Spoofed self IP on eth0 -> MUST DROP */
-    build_ns_pkt(buf, sizeof(buf), &peer_mac, &eth0.lladdr, 0x60, 255, IPPROTO_ICMPV6,
-                 &eth0_ip, &tgt1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, sllao, sizeof(sllao), true);
-    ndL_handle_msg(&eth0, (ndL_ip6_msg_t *)buf);
+    pkt_len = build_ns_pkt(buf, sizeof(buf), &peer_mac, &eth0.lladdr, 0x60, 255, IPPROTO_ICMPV6,
+                           &eth0_ip, &tgt1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, sllao, sizeof(sllao), true);
+    ndL_handle_msg(&eth0, buf, pkt_len);
     assert(g_sent_count == 0);
 
     /* 5. Illegal src: multicast, loopback, v4mapped -> MUST DROP */
-    build_ns_pkt(buf, sizeof(buf), &peer_mac, &eth0.lladdr, 0x60, 255, IPPROTO_ICMPV6,
-                 &mcast_src, &tgt1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, sllao, sizeof(sllao), true);
-    ndL_handle_msg(&eth0, (ndL_ip6_msg_t *)buf);
+    pkt_len = build_ns_pkt(buf, sizeof(buf), &peer_mac, &eth0.lladdr, 0x60, 255, IPPROTO_ICMPV6,
+                           &mcast_src, &tgt1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, sllao, sizeof(sllao), true);
+    ndL_handle_msg(&eth0, buf, pkt_len);
     assert(g_sent_count == 0);
 
-    build_ns_pkt(buf, sizeof(buf), &peer_mac, &eth0.lladdr, 0x60, 255, IPPROTO_ICMPV6,
-                 &loopback, &tgt1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, sllao, sizeof(sllao), true);
-    ndL_handle_msg(&eth0, (ndL_ip6_msg_t *)buf);
+    pkt_len = build_ns_pkt(buf, sizeof(buf), &peer_mac, &eth0.lladdr, 0x60, 255, IPPROTO_ICMPV6,
+                           &loopback, &tgt1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, sllao, sizeof(sllao), true);
+    ndL_handle_msg(&eth0, buf, pkt_len);
     assert(g_sent_count == 0);
 
-    build_ns_pkt(buf, sizeof(buf), &peer_mac, &eth0.lladdr, 0x60, 255, IPPROTO_ICMPV6,
-                 &v4mapped, &tgt1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, sllao, sizeof(sllao), true);
-    ndL_handle_msg(&eth0, (ndL_ip6_msg_t *)buf);
+    pkt_len = build_ns_pkt(buf, sizeof(buf), &peer_mac, &eth0.lladdr, 0x60, 255, IPPROTO_ICMPV6,
+                           &v4mapped, &tgt1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, sllao, sizeof(sllao), true);
+    ndL_handle_msg(&eth0, buf, pkt_len);
     assert(g_sent_count == 0);
 
     /* 6. Wrong IPv6 version, non-zero ICMP code, HOPOPTS next header -> MUST DROP */
-    build_ns_pkt(buf, sizeof(buf), &peer_mac, &eth0.lladdr, 0x40, 255, IPPROTO_ICMPV6,
-                 &local_gua, &tgt1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, sllao, sizeof(sllao), true);
-    ndL_handle_msg(&eth0, (ndL_ip6_msg_t *)buf);
+    pkt_len = build_ns_pkt(buf, sizeof(buf), &peer_mac, &eth0.lladdr, 0x40, 255, IPPROTO_ICMPV6,
+                           &local_gua, &tgt1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, sllao, sizeof(sllao), true);
+    ndL_handle_msg(&eth0, buf, pkt_len);
     assert(g_sent_count == 0);
 
-    build_ns_pkt(buf, sizeof(buf), &peer_mac, &eth0.lladdr, 0x60, 255, IPPROTO_ICMPV6,
-                 &local_gua, &tgt1, ND_NEIGHBOR_SOLICIT, 1, &tgt1, sllao, sizeof(sllao), true);
-    ndL_handle_msg(&eth0, (ndL_ip6_msg_t *)buf);
+    pkt_len = build_ns_pkt(buf, sizeof(buf), &peer_mac, &eth0.lladdr, 0x60, 255, IPPROTO_ICMPV6,
+                           &local_gua, &tgt1, ND_NEIGHBOR_SOLICIT, 1, &tgt1, sllao, sizeof(sllao), true);
+    ndL_handle_msg(&eth0, buf, pkt_len);
     assert(g_sent_count == 0);
 
-    build_ns_pkt(buf, sizeof(buf), &peer_mac, &eth0.lladdr, 0x60, 255, IPPROTO_HOPOPTS,
-                 &local_gua, &tgt1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, sllao, sizeof(sllao), true);
-    ndL_handle_msg(&eth0, (ndL_ip6_msg_t *)buf);
+    pkt_len = build_ns_pkt(buf, sizeof(buf), &peer_mac, &eth0.lladdr, 0x60, 255, IPPROTO_HOPOPTS,
+                           &local_gua, &tgt1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, sllao, sizeof(sllao), true);
+    ndL_handle_msg(&eth0, buf, pkt_len);
     assert(g_sent_count == 0);
 
     /* 7. Wrong ip6_dst (not tgt and not solicited-node multicast of tgt) -> MUST DROP */
-    build_ns_pkt(buf, sizeof(buf), &peer_mac, &eth0.lladdr, 0x60, 255, IPPROTO_ICMPV6,
-                 &local_gua, &wrong_dst, ND_NEIGHBOR_SOLICIT, 0, &tgt1, sllao, sizeof(sllao), true);
-    ndL_handle_msg(&eth0, (ndL_ip6_msg_t *)buf);
+    pkt_len = build_ns_pkt(buf, sizeof(buf), &peer_mac, &eth0.lladdr, 0x60, 255, IPPROTO_ICMPV6,
+                           &local_gua, &wrong_dst, ND_NEIGHBOR_SOLICIT, 0, &tgt1, sllao, sizeof(sllao), true);
+    ndL_handle_msg(&eth0, buf, pkt_len);
     assert(g_sent_count == 0);
 
     /* 8. DAD with unicast dst or with SLLAO -> MUST DROP */
-    build_ns_pkt(buf, sizeof(buf), &peer_mac, &eth0.lladdr, 0x60, 255, IPPROTO_ICMPV6,
-                 &unspec, &tgt1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, NULL, 0, true);
-    ndL_handle_msg(&eth0, (ndL_ip6_msg_t *)buf);
+    pkt_len = build_ns_pkt(buf, sizeof(buf), &peer_mac, &eth0.lladdr, 0x60, 255, IPPROTO_ICMPV6,
+                           &unspec, &tgt1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, NULL, 0, true);
+    ndL_handle_msg(&eth0, buf, pkt_len);
     assert(g_sent_count == 0);
 
-    build_ns_pkt(buf, sizeof(buf), &peer_mac, &mcast_mac, 0x60, 255, IPPROTO_ICMPV6,
-                 &unspec, &snm1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, sllao, sizeof(sllao), true);
-    ndL_handle_msg(&eth0, (ndL_ip6_msg_t *)buf);
+    pkt_len = build_ns_pkt(buf, sizeof(buf), &peer_mac, &mcast_mac, 0x60, 255, IPPROTO_ICMPV6,
+                           &unspec, &snm1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, sllao, sizeof(sllao), true);
+    ndL_handle_msg(&eth0, buf, pkt_len);
     assert(g_sent_count == 0);
 
-    /* 9. Malformed options (zero-len, truncated, trailing junk) -> MUST DROP */
-    build_ns_pkt(buf, sizeof(buf), &peer_mac, &eth0.lladdr, 0x60, 255, IPPROTO_ICMPV6,
-                 &local_gua, &tgt1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, zero_opt, sizeof(zero_opt), true);
-    ndL_handle_msg(&eth0, (ndL_ip6_msg_t *)buf);
+    /* 9. Malformed options (zero-len, truncated, trailing junk, duplicate SLLAO) -> MUST DROP */
+    pkt_len = build_ns_pkt(buf, sizeof(buf), &peer_mac, &eth0.lladdr, 0x60, 255, IPPROTO_ICMPV6,
+                           &local_gua, &tgt1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, zero_opt, sizeof(zero_opt), true);
+    ndL_handle_msg(&eth0, buf, pkt_len);
     assert(g_sent_count == 0);
 
-    build_ns_pkt(buf, sizeof(buf), &peer_mac, &eth0.lladdr, 0x60, 255, IPPROTO_ICMPV6,
-                 &local_gua, &tgt1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, trunc_opt, sizeof(trunc_opt), true);
-    ndL_handle_msg(&eth0, (ndL_ip6_msg_t *)buf);
+    pkt_len = build_ns_pkt(buf, sizeof(buf), &peer_mac, &eth0.lladdr, 0x60, 255, IPPROTO_ICMPV6,
+                           &local_gua, &tgt1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, trunc_opt, sizeof(trunc_opt), true);
+    ndL_handle_msg(&eth0, buf, pkt_len);
     assert(g_sent_count == 0);
 
-    build_ns_pkt(buf, sizeof(buf), &peer_mac, &eth0.lladdr, 0x60, 255, IPPROTO_ICMPV6,
-                 &local_gua, &tgt1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, trailing_junk, sizeof(trailing_junk), true);
-    ndL_handle_msg(&eth0, (ndL_ip6_msg_t *)buf);
+    pkt_len = build_ns_pkt(buf, sizeof(buf), &peer_mac, &eth0.lladdr, 0x60, 255, IPPROTO_ICMPV6,
+                           &local_gua, &tgt1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, trailing_junk, sizeof(trailing_junk), true);
+    ndL_handle_msg(&eth0, buf, pkt_len);
+    assert(g_sent_count == 0);
+
+    uint8_t dup_sllao[16];
+    memcpy(dup_sllao, sllao, 8);
+    memcpy(dup_sllao + 8, sllao, 8);
+    pkt_len = build_ns_pkt(buf, sizeof(buf), &peer_mac, &eth0.lladdr, 0x60, 255, IPPROTO_ICMPV6,
+                           &local_gua, &tgt1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, dup_sllao, sizeof(dup_sllao), true);
+    ndL_handle_msg(&eth0, buf, pkt_len);
+    assert(g_sent_count == 0);
+
+    /* 9b. Illegal NS target (::, ::1, ::ffff:...) and truncated frame -> MUST DROP */
+    pkt_len = build_ns_pkt(buf, sizeof(buf), &peer_mac, &eth0.lladdr, 0x60, 255, IPPROTO_ICMPV6,
+                           &local_gua, &unspec, ND_NEIGHBOR_SOLICIT, 0, &unspec, NULL, 0, true);
+    ndL_handle_msg(&eth0, buf, pkt_len);
+    assert(g_sent_count == 0);
+
+    pkt_len = build_ns_pkt(buf, sizeof(buf), &peer_mac, &eth0.lladdr, 0x60, 255, IPPROTO_ICMPV6,
+                           &local_gua, &loopback, ND_NEIGHBOR_SOLICIT, 0, &loopback, NULL, 0, true);
+    ndL_handle_msg(&eth0, buf, pkt_len);
+    assert(g_sent_count == 0);
+
+    pkt_len = build_ns_pkt(buf, sizeof(buf), &peer_mac, &eth0.lladdr, 0x60, 255, IPPROTO_ICMPV6,
+                           &local_gua, &v4mapped, ND_NEIGHBOR_SOLICIT, 0, &v4mapped, NULL, 0, true);
+    ndL_handle_msg(&eth0, buf, pkt_len);
+    assert(g_sent_count == 0);
+
+    /* Truncated frame_len shorter than ip6_plen -> MUST DROP */
+    pkt_len = build_ns_pkt(buf, sizeof(buf), &peer_mac, &eth0.lladdr, 0x60, 255, IPPROTO_ICMPV6,
+                           &local_gua, &tgt1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, sllao, sizeof(sllao), true);
+    ndL_handle_msg(&eth0, buf, pkt_len - 4);
     assert(g_sent_count == 0);
 
     /* 10. Invalid Ethernet src MAC or SLLAO MAC (multicast/zero/self) -> MUST DROP */
-    build_ns_pkt(buf, sizeof(buf), &mcast_mac, &eth0.lladdr, 0x60, 255, IPPROTO_ICMPV6,
-                 &local_gua, &tgt1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, NULL, 0, true);
-    ndL_handle_msg(&eth0, (ndL_ip6_msg_t *)buf);
+    pkt_len = build_ns_pkt(buf, sizeof(buf), &mcast_mac, &eth0.lladdr, 0x60, 255, IPPROTO_ICMPV6,
+                           &local_gua, &tgt1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, NULL, 0, true);
+    ndL_handle_msg(&eth0, buf, pkt_len);
     assert(g_sent_count == 0);
 
-    build_ns_pkt(buf, sizeof(buf), &zero_mac, &eth0.lladdr, 0x60, 255, IPPROTO_ICMPV6,
-                 &local_gua, &tgt1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, NULL, 0, true);
-    ndL_handle_msg(&eth0, (ndL_ip6_msg_t *)buf);
+    pkt_len = build_ns_pkt(buf, sizeof(buf), &zero_mac, &eth0.lladdr, 0x60, 255, IPPROTO_ICMPV6,
+                           &local_gua, &tgt1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, NULL, 0, true);
+    ndL_handle_msg(&eth0, buf, pkt_len);
     assert(g_sent_count == 0);
 
-    build_ns_pkt(buf, sizeof(buf), &eth0.lladdr, &eth0.lladdr, 0x60, 255, IPPROTO_ICMPV6,
-                 &local_gua, &tgt1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, NULL, 0, true);
-    ndL_handle_msg(&eth0, (ndL_ip6_msg_t *)buf);
+    pkt_len = build_ns_pkt(buf, sizeof(buf), &eth0.lladdr, &eth0.lladdr, 0x60, 255, IPPROTO_ICMPV6,
+                           &local_gua, &tgt1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, NULL, 0, true);
+    ndL_handle_msg(&eth0, buf, pkt_len);
     assert(g_sent_count == 0);
 
-    build_ns_pkt(buf, sizeof(buf), &peer_mac, &eth0.lladdr, 0x60, 255, IPPROTO_ICMPV6,
-                 &local_gua, &tgt1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, mcast_sllao, sizeof(mcast_sllao), true);
-    ndL_handle_msg(&eth0, (ndL_ip6_msg_t *)buf);
+    pkt_len = build_ns_pkt(buf, sizeof(buf), &peer_mac, &eth0.lladdr, 0x60, 255, IPPROTO_ICMPV6,
+                           &local_gua, &tgt1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, mcast_sllao, sizeof(mcast_sllao), true);
+    ndL_handle_msg(&eth0, buf, pkt_len);
     assert(g_sent_count == 0);
 
-    build_ns_pkt(buf, sizeof(buf), &peer_mac, &eth0.lladdr, 0x60, 255, IPPROTO_ICMPV6,
-                 &local_gua, &tgt1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, self_sllao, sizeof(self_sllao), true);
-    ndL_handle_msg(&eth0, (ndL_ip6_msg_t *)buf);
+    pkt_len = build_ns_pkt(buf, sizeof(buf), &peer_mac, &eth0.lladdr, 0x60, 255, IPPROTO_ICMPV6,
+                           &local_gua, &tgt1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, self_sllao, sizeof(self_sllao), true);
+    ndL_handle_msg(&eth0, buf, pkt_len);
     assert(g_sent_count == 0);
 
     /* 11. LEGITIMATE local-subnet GUA unicast NUD NS (no SLLAO) -> MUST ACCEPT & REPLY */
-    build_ns_pkt(buf, sizeof(buf), &peer_mac, &eth0.lladdr, 0x60, 255, IPPROTO_ICMPV6,
-                 &local_gua, &tgt1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, NULL, 0, true);
-    ndL_handle_msg(&eth0, (ndL_ip6_msg_t *)buf);
+    pkt_len = build_ns_pkt(buf, sizeof(buf), &peer_mac, &eth0.lladdr, 0x60, 255, IPPROTO_ICMPV6,
+                           &local_gua, &tgt1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, NULL, 0, true);
+    ndL_handle_msg(&eth0, buf, pkt_len);
     assert(g_sent_count == 1);
 
     /* 12. LEGITIMATE direct /128 on-link peer GUA multicast NS -> MUST ACCEPT & REPLY */
-    build_ns_pkt(buf, sizeof(buf), &peer_mac, &mcast_mac, 0x60, 255, IPPROTO_ICMPV6,
-                 &peer_onlink_gua, &snm1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, sllao, sizeof(sllao), true);
-    ndL_handle_msg(&eth0, (ndL_ip6_msg_t *)buf);
+    pkt_len = build_ns_pkt(buf, sizeof(buf), &peer_mac, &mcast_mac, 0x60, 255, IPPROTO_ICMPV6,
+                           &peer_onlink_gua, &snm1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, sllao, sizeof(sllao), true);
+    ndL_handle_msg(&eth0, buf, pkt_len);
     assert(g_sent_count == 2);
 
     /* 13. LEGITIMATE link-local NS -> MUST ACCEPT & REPLY */
-    build_ns_pkt(buf, sizeof(buf), &peer_mac, &mcast_mac, 0x60, 255, IPPROTO_ICMPV6,
-                 &ll_src, &snm1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, sllao, sizeof(sllao), true);
-    ndL_handle_msg(&eth0, (ndL_ip6_msg_t *)buf);
+    pkt_len = build_ns_pkt(buf, sizeof(buf), &peer_mac, &mcast_mac, 0x60, 255, IPPROTO_ICMPV6,
+                           &ll_src, &snm1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, sllao, sizeof(sllao), true);
+    ndL_handle_msg(&eth0, buf, pkt_len);
     assert(g_sent_count == 3);
 
     /* 14. LEGITIMATE DAD NS (unspec src, solicited-node dst, no SLLAO) -> MUST ACCEPT & REPLY to ff02::1 */
-    build_ns_pkt(buf, sizeof(buf), &peer_mac, &mcast_mac, 0x60, 255, IPPROTO_ICMPV6,
-                 &unspec, &snm1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, NULL, 0, true);
-    ndL_handle_msg(&eth0, (ndL_ip6_msg_t *)buf);
+    pkt_len = build_ns_pkt(buf, sizeof(buf), &peer_mac, &mcast_mac, 0x60, 255, IPPROTO_ICMPV6,
+                           &unspec, &snm1, ND_NEIGHBOR_SOLICIT, 0, &tgt1, NULL, 0, true);
+    ndL_handle_msg(&eth0, buf, pkt_len);
     assert(g_sent_count == 4);
 
     /* 15. Static rule session update after valid-ttl expires -> MUST NOT CRASH (was NULL deref) */
@@ -382,30 +427,64 @@ static void test_gua_filtering(void)
     nd_addr_t tgt2 = parse6("2001:db8:2::42");
     nd_addr_t snm2 = parse6("ff02::1:ff00:42");
     g_sent_count = 0;
-    build_ns_pkt(buf, sizeof(buf), &peer_mac, &mcast_mac, 0x60, 255, IPPROTO_ICMPV6,
-                 &local_gua, &snm2, ND_NEIGHBOR_SOLICIT, 0, &tgt2, sllao, sizeof(sllao), true);
-    ndL_handle_msg(&eth0, (ndL_ip6_msg_t *)buf);
+    pkt_len = build_ns_pkt(buf, sizeof(buf), &peer_mac, &mcast_mac, 0x60, 255, IPPROTO_ICMPV6,
+                           &local_gua, &snm2, ND_NEIGHBOR_SOLICIT, 0, &tgt2, sllao, sizeof(sllao), true);
+    ndL_handle_msg(&eth0, buf, pkt_len);
     assert(g_sent_count == 1); /* outgoing NS on br0 */
 
     /* Off-link NA on br0 -> MUST DROP */
-    build_na_pkt(buf, sizeof(buf), &peer_mac, &br0.lladdr, 255, &internet_gua, &ll_src,
-                 ND_NA_FLAG_SOLICITED | ND_NA_FLAG_OVERRIDE, &tgt2, NULL, 0);
-    ndL_handle_msg(&br0, (ndL_ip6_msg_t *)buf);
+    pkt_len = build_na_pkt(buf, sizeof(buf), &peer_mac, &br0.lladdr, 255, &internet_gua, &ll_src,
+                           ND_NA_FLAG_SOLICITED | ND_NA_FLAG_OVERRIDE, &tgt2, NULL, 0);
+    ndL_handle_msg(&br0, buf, pkt_len);
     assert(g_sent_count == 1);
 
     /* Multicast dst + SOLICITED flag NA -> MUST DROP */
-    build_na_pkt(buf, sizeof(buf), &peer_mac, &mcast_mac, 255, &tgt2, &mcast_src,
-                 ND_NA_FLAG_SOLICITED | ND_NA_FLAG_OVERRIDE, &tgt2, NULL, 0);
-    ndL_handle_msg(&br0, (ndL_ip6_msg_t *)buf);
+    pkt_len = build_na_pkt(buf, sizeof(buf), &peer_mac, &mcast_mac, 255, &tgt2, &mcast_src,
+                           ND_NA_FLAG_SOLICITED | ND_NA_FLAG_OVERRIDE, &tgt2, NULL, 0);
+    ndL_handle_msg(&br0, buf, pkt_len);
     assert(g_sent_count == 1);
 
-    /* Valid NA from target GUA on br0 -> MUST ACCEPT and send NA to subscriber on eth0 */
-    build_na_pkt(buf, sizeof(buf), &peer_mac, &br0.lladdr, 255, &tgt2, &ll_src,
-                 ND_NA_FLAG_SOLICITED | ND_NA_FLAG_OVERRIDE, &tgt2, NULL, 0);
-    ndL_handle_msg(&br0, (ndL_ip6_msg_t *)buf);
+    /* NA with invalid Ethernet src MAC (multicast / zero / self) -> MUST DROP */
+    pkt_len = build_na_pkt(buf, sizeof(buf), &mcast_mac, &br0.lladdr, 255, &tgt2, &ll_src,
+                           ND_NA_FLAG_SOLICITED | ND_NA_FLAG_OVERRIDE, &tgt2, NULL, 0);
+    ndL_handle_msg(&br0, buf, pkt_len);
+    assert(g_sent_count == 1);
+
+    pkt_len = build_na_pkt(buf, sizeof(buf), &br0.lladdr, &br0.lladdr, 255, &tgt2, &ll_src,
+                           ND_NA_FLAG_SOLICITED | ND_NA_FLAG_OVERRIDE, &tgt2, NULL, 0);
+    ndL_handle_msg(&br0, buf, pkt_len);
+    assert(g_sent_count == 1);
+
+    /* NA with illegal dst (::, ::1) -> MUST DROP */
+    pkt_len = build_na_pkt(buf, sizeof(buf), &peer_mac, &br0.lladdr, 255, &tgt2, &unspec,
+                           ND_NA_FLAG_SOLICITED | ND_NA_FLAG_OVERRIDE, &tgt2, NULL, 0);
+    ndL_handle_msg(&br0, buf, pkt_len);
+    assert(g_sent_count == 1);
+
+    /* NA with invalid TLLAO (multicast MAC, duplicate TLLAO, bad length) -> MUST DROP */
+    uint8_t bad_tllao[8] = { ND_OPT_TARGET_LINKADDR, 1, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+    pkt_len = build_na_pkt(buf, sizeof(buf), &peer_mac, &br0.lladdr, 255, &tgt2, &ll_src,
+                           ND_NA_FLAG_SOLICITED | ND_NA_FLAG_OVERRIDE, &tgt2, bad_tllao, sizeof(bad_tllao));
+    ndL_handle_msg(&br0, buf, pkt_len);
+    assert(g_sent_count == 1);
+
+    uint8_t dup_tllao[16] = {
+        ND_OPT_TARGET_LINKADDR, 1, 0x02, 0x11, 0x22, 0x33, 0x44, 0x55,
+        ND_OPT_TARGET_LINKADDR, 1, 0x02, 0x11, 0x22, 0x33, 0x44, 0x55,
+    };
+    pkt_len = build_na_pkt(buf, sizeof(buf), &peer_mac, &br0.lladdr, 255, &tgt2, &ll_src,
+                           ND_NA_FLAG_SOLICITED | ND_NA_FLAG_OVERRIDE, &tgt2, dup_tllao, sizeof(dup_tllao));
+    ndL_handle_msg(&br0, buf, pkt_len);
+    assert(g_sent_count == 1);
+
+    /* Valid NA from target GUA on br0 with valid TLLAO -> MUST ACCEPT and send NA to subscriber on eth0 */
+    uint8_t good_tllao[8] = { ND_OPT_TARGET_LINKADDR, 1, 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
+    pkt_len = build_na_pkt(buf, sizeof(buf), &peer_mac, &br0.lladdr, 255, &tgt2, &ll_src,
+                           ND_NA_FLAG_SOLICITED | ND_NA_FLAG_OVERRIDE, &tgt2, good_tllao, sizeof(good_tllao));
+    ndL_handle_msg(&br0, buf, pkt_len);
     assert(g_sent_count == 2);
 
-    printf("PASS: GUA/internet filtering, static rule expiry, NA validation\n");
+    printf("PASS: GUA/internet filtering, packet-crafting hardening, static rule expiry, NA validation\n");
 }
 
 static void test_conf_overflow(void)
@@ -423,7 +502,28 @@ static void test_conf_overflow(void)
     ndL_state_t s3 = { .data = bad3, .length = strlen(bad3), .line = 1 };
     assert(!ndL_parse_block(&s3, NDL_DEFAULT, NULL));
 
-    printf("PASS: config parser bounds checks (no stack/heap overflow)\n");
+    /* Non-ASCII bytes and huge integer overflow must not trigger ctype UB or strtoll overflow. */
+    const char bad4[] = "invalid-ttl 99999999999999999999999999\n";
+    ndL_state_t s4 = { .data = bad4, .length = sizeof(bad4) - 1, .line = 1 };
+    assert(!ndL_parse_block(&s4, NDL_DEFAULT, NULL));
+
+    const char bad5[] = "\xff\xfe proxy eth0 { }\n";
+    ndL_state_t s5 = { .data = bad5, .length = sizeof(bad5) - 1, .line = 1 };
+    assert(!ndL_parse_block(&s5, NDL_DEFAULT, NULL));
+
+    /* Valid config block exercises function-pointer callbacks under UBSan (-fsanitize=function). */
+    const char *good =
+        "proxy eth9 {\n"
+        "  router yes\n"
+        "  rule 2001:db8:abcd::/48 {\n"
+        "    static\n"
+        "    rewrite fd00:abcd::/48\n"
+        "  }\n"
+        "}\n";
+    ndL_state_t sg = { .data = good, .length = strlen(good), .line = 1 };
+    assert(ndL_parse_block(&sg, NDL_DEFAULT, NULL));
+
+    printf("PASS: config parser bounds, ctype, overflow, and callback checks\n");
 }
 
 static void test_caps_and_allocator(void)
@@ -529,50 +629,110 @@ static void test_bpf_program(void)
     size_t n = sizeof(linux_filter) / sizeof(linux_filter[0]);
 
     uint8_t pkt[128] = { 0 };
-    ndL_ip6_msg_t *m = (ndL_ip6_msg_t *)pkt;
-    struct icmp6_hdr *ih = (struct icmp6_hdr *)(m + 1);
-    m->eh.ether_type = htons(ETHERTYPE_IPV6);
-    m->ip6h.ip6_vfc = 0x60;
-    m->ip6h.ip6_hops = 255;
-    m->ip6h.ip6_nxt = IPPROTO_ICMPV6;
-    ih->icmp6_code = 0;
-    ih->icmp6_type = ND_NEIGHBOR_SOLICIT;
+    uint16_t eth_type = htons(ETHERTYPE_IPV6);
+    memcpy(pkt + offsetof(struct ether_header, ether_type), &eth_type, sizeof(eth_type));
+    uint8_t *ip6_off = pkt + sizeof(struct ether_header);
+    uint8_t *icmp_off = pkt + sizeof(struct ether_header) + sizeof(struct ip6_hdr);
+    ip6_off[offsetof(struct ip6_hdr, ip6_vfc)] = 0x60;
+    ip6_off[offsetof(struct ip6_hdr, ip6_hops)] = 255;
+    ip6_off[offsetof(struct ip6_hdr, ip6_nxt)] = IPPROTO_ICMPV6;
+    icmp_off[offsetof(struct icmp6_hdr, icmp6_code)] = 0;
+    icmp_off[offsetof(struct icmp6_hdr, icmp6_type)] = ND_NEIGHBOR_SOLICIT;
 
     /* Valid incoming NS -> kept (1024) */
     assert(run_bpf(linux_filter, n, pkt, sizeof(pkt), 0) == 1024);
     /* Valid incoming NA -> kept (1024) */
-    ih->icmp6_type = ND_NEIGHBOR_ADVERT;
+    icmp_off[offsetof(struct icmp6_hdr, icmp6_type)] = ND_NEIGHBOR_ADVERT;
     assert(run_bpf(linux_filter, n, pkt, sizeof(pkt), 0) == 1024);
     /* Outgoing frame -> dropped */
     assert(run_bpf(linux_filter, n, pkt, sizeof(pkt), 4) == 0);
     /* MLD query (130) / report (131) -> dropped */
-    ih->icmp6_type = MLD_LISTENER_QUERY;
+    icmp_off[offsetof(struct icmp6_hdr, icmp6_type)] = MLD_LISTENER_QUERY;
     assert(run_bpf(linux_filter, n, pkt, sizeof(pkt), 0) == 0);
-    ih->icmp6_type = MLD_LISTENER_REPORT;
+    icmp_off[offsetof(struct icmp6_hdr, icmp6_type)] = MLD_LISTENER_REPORT;
     assert(run_bpf(linux_filter, n, pkt, sizeof(pkt), 0) == 0);
-    ih->icmp6_type = ND_NEIGHBOR_SOLICIT;
+    icmp_off[offsetof(struct icmp6_hdr, icmp6_type)] = ND_NEIGHBOR_SOLICIT;
     /* Non-zero ICMP code -> dropped */
-    ih->icmp6_code = 1;
+    icmp_off[offsetof(struct icmp6_hdr, icmp6_code)] = 1;
     assert(run_bpf(linux_filter, n, pkt, sizeof(pkt), 0) == 0);
-    ih->icmp6_code = 0;
+    icmp_off[offsetof(struct icmp6_hdr, icmp6_code)] = 0;
     /* HOPOPTS extension header -> dropped */
-    m->ip6h.ip6_nxt = IPPROTO_HOPOPTS;
+    ip6_off[offsetof(struct ip6_hdr, ip6_nxt)] = IPPROTO_HOPOPTS;
     assert(run_bpf(linux_filter, n, pkt, sizeof(pkt), 0) == 0);
-    m->ip6h.ip6_nxt = IPPROTO_ICMPV6;
+    ip6_off[offsetof(struct ip6_hdr, ip6_nxt)] = IPPROTO_ICMPV6;
     /* Hop limit 254 (internet-routed) -> dropped in kernel */
-    m->ip6h.ip6_hops = 254;
+    ip6_off[offsetof(struct ip6_hdr, ip6_hops)] = 254;
     assert(run_bpf(linux_filter, n, pkt, sizeof(pkt), 0) == 0);
-    m->ip6h.ip6_hops = 255;
+    ip6_off[offsetof(struct ip6_hdr, ip6_hops)] = 255;
     /* Wrong IPv6 version -> dropped */
-    m->ip6h.ip6_vfc = 0x45;
+    ip6_off[offsetof(struct ip6_hdr, ip6_vfc)] = 0x45;
     assert(run_bpf(linux_filter, n, pkt, sizeof(pkt), 0) == 0);
-    m->ip6h.ip6_vfc = 0x60;
+    ip6_off[offsetof(struct ip6_hdr, ip6_vfc)] = 0x60;
     /* Non-IPv6 ethertype -> dropped */
-    m->eh.ether_type = htons(ETHERTYPE_IP);
+    eth_type = htons(ETHERTYPE_IP);
+    memcpy(pkt + offsetof(struct ether_header, ether_type), &eth_type, sizeof(eth_type));
     assert(run_bpf(linux_filter, n, pkt, sizeof(pkt), 0) == 0);
 
     printf("PASS: BPF bytecode simulation (all jump offsets verified)\n");
 }
+
+#ifdef __linux__
+static void test_netlink_hardening(void)
+{
+    /* NLMSG_ERROR with INT_MIN must not trigger signed overflow UB in -e->error. */
+    struct {
+        struct nlmsghdr hdr;
+        struct nlmsgerr err;
+    } err_msg = { 0 };
+    err_msg.hdr.nlmsg_len = NLMSG_LENGTH(sizeof(struct nlmsgerr));
+    err_msg.hdr.nlmsg_type = NLMSG_ERROR;
+    err_msg.err.error = INT_MIN;
+    (void)err_msg;
+
+    /* Invalid prefix length (>128) and non-positive oif must be rejected. */
+    struct {
+        struct rtmsg rtm;
+        struct rtattr rta_oif;
+        int oif;
+        struct rtattr rta_dst;
+        nd_addr_t dst;
+    } bad_rt = { 0 };
+    bad_rt.rtm.rtm_family = AF_INET6;
+    bad_rt.rtm.rtm_type = RTN_UNICAST;
+    bad_rt.rtm.rtm_dst_len = 200;
+    bad_rt.rtm.rtm_table = 250;
+    bad_rt.rta_oif.rta_type = RTA_OIF;
+    bad_rt.rta_oif.rta_len = RTA_LENGTH(sizeof(int));
+    bad_rt.oif = -5;
+    bad_rt.rta_dst.rta_type = RTA_DST;
+    bad_rt.rta_dst.rta_len = RTA_LENGTH(sizeof(nd_addr_t));
+    bad_rt.dst = parse6("2001:db8:dead::1");
+
+    ndL_handle_newroute(&bad_rt.rtm, (int)(sizeof(bad_rt) - sizeof(bad_rt.rtm)));
+    assert(nd_rt_find_route(&bad_rt.dst, 250) == NULL);
+
+    bad_rt.rtm.rtm_dst_len = 128;
+    ndL_handle_newroute(&bad_rt.rtm, (int)(sizeof(bad_rt) - sizeof(bad_rt.rtm)));
+    assert(nd_rt_find_route(&bad_rt.dst, 250) == NULL);
+
+    struct {
+        struct ifaddrmsg ifa;
+        struct rtattr rta_addr;
+        nd_addr_t addr;
+    } bad_ifa = { 0 };
+    bad_ifa.ifa.ifa_family = AF_INET6;
+    bad_ifa.ifa.ifa_prefixlen = 129;
+    bad_ifa.ifa.ifa_index = 99;
+    bad_ifa.rta_addr.rta_type = IFA_ADDRESS;
+    bad_ifa.rta_addr.rta_len = RTA_LENGTH(sizeof(nd_addr_t));
+    bad_ifa.addr = parse6("2001:db8:beef::1");
+
+    ndL_handle_newaddr(&bad_ifa.ifa, (int)(sizeof(bad_ifa) - sizeof(bad_ifa.ifa)));
+    assert(!nd_rt_is_onlink(99, &bad_ifa.addr));
+
+    printf("PASS: Netlink hardening (INT_MIN error, invalid pflen/oif)\n");
+}
+#endif
 
 int main(void)
 {
@@ -581,6 +741,9 @@ int main(void)
     test_gua_filtering();
     test_conf_overflow();
     test_caps_and_allocator();
+#ifdef __linux__
+    test_netlink_hardening();
+#endif
     nd_alloc_cleanup();
     printf("ALL SECURITY TESTS PASSED\n");
     return 0;

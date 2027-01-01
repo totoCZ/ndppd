@@ -71,24 +71,21 @@ enum { NDL_DEFAULT, NDL_PROXY, NDL_RULE };
 //! Configuration types.
 enum { NDL_NONE, NDL_INT, NDL_BOOL, NDL_ADDR, NDL_NAME, NDL_LLADDR };
 
-static bool ndL_parse_rule(ndL_state_t *state, ndL_cfinfo_t *info, nd_proxy_t *proxy);
-static bool ndL_parse_rewrite(ndL_state_t *state, ndL_cfinfo_t *info, nd_rule_t *rule);
-static bool ndL_parse_proxy(ndL_state_t *state, ND_UNUSED ndL_cfinfo_t *u1, ND_UNUSED void *u2);
-static bool ndL_parse_mode(ndL_state_t *state, ndL_cfinfo_t *info, nd_rule_t *rule);
+static bool ndL_parse_rule(ndL_state_t *state, const ndL_cfinfo_t *info, void *ptr);
+static bool ndL_parse_rewrite(ndL_state_t *state, const ndL_cfinfo_t *info, void *ptr);
+static bool ndL_parse_proxy(ndL_state_t *state, ND_UNUSED const ndL_cfinfo_t *u1, ND_UNUSED void *u2);
+static bool ndL_parse_mode(ndL_state_t *state, const ndL_cfinfo_t *info, void *ptr);
 
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wincompatible-pointer-types"
-#pragma GCC diagnostic ignored "-Wint-conversion"
 static const ndL_cfinfo_t ndL_cfinfo_table[] = {
     { "proxy", NDL_DEFAULT, NDL_NONE, 0, 0, 0, ndL_parse_proxy },
     { "rule", NDL_PROXY, NDL_NONE, 0, 0, 0, ndL_parse_rule },
     { "rewrite", NDL_RULE, NDL_NONE, 0, 0, 0, ndL_parse_rewrite },
-    { "invalid-ttl", NDL_DEFAULT, NDL_INT, &nd_conf_invalid_ttl, 1000, 3600000, NULL },
-    { "valid-ttl", NDL_DEFAULT, NDL_INT, &nd_conf_valid_ttl, 10000, 3600000, NULL },
-    { "renew", NDL_DEFAULT, NDL_INT, &nd_conf_renew, 0, 0, NULL },
-    { "retrans-limit", NDL_DEFAULT, NDL_INT, &nd_conf_retrans_limit, 0, 10, NULL },
-    { "retrans-time", NDL_DEFAULT, NDL_INT, &nd_conf_retrans_time, 0, 60000, NULL },
-    { "keepalive", NDL_DEFAULT, NDL_BOOL, &nd_conf_keepalive, 0, 0, NULL },
+    { "invalid-ttl", NDL_DEFAULT, NDL_INT, (uintptr_t)&nd_conf_invalid_ttl, 1000, 3600000, NULL },
+    { "valid-ttl", NDL_DEFAULT, NDL_INT, (uintptr_t)&nd_conf_valid_ttl, 10000, 3600000, NULL },
+    { "renew", NDL_DEFAULT, NDL_INT, (uintptr_t)&nd_conf_renew, 0, 0, NULL },
+    { "retrans-limit", NDL_DEFAULT, NDL_INT, (uintptr_t)&nd_conf_retrans_limit, 0, 10, NULL },
+    { "retrans-time", NDL_DEFAULT, NDL_INT, (uintptr_t)&nd_conf_retrans_time, 0, 60000, NULL },
+    { "keepalive", NDL_DEFAULT, NDL_BOOL, (uintptr_t)&nd_conf_keepalive, 0, 0, NULL },
     { "router", NDL_PROXY, NDL_BOOL, offsetof(nd_proxy_t, router), 0, 0, NULL },
     { "auto", NDL_RULE, NDL_NONE, 0, 0, 0, ndL_parse_mode },
     { "static", NDL_RULE, NDL_NONE, 0, 0, 0, ndL_parse_mode },
@@ -101,7 +98,6 @@ static const ndL_cfinfo_t ndL_cfinfo_table[] = {
 #endif
     { 0 },
 };
-#pragma GCC diagnostic pop
 
 static void ndL_error(const ndL_state_t *state, const char *fmt, ...)
 {
@@ -130,7 +126,7 @@ static void ndL_skip(ndL_state_t *state)
         if (c == '#')
             comment = true;
 
-        if (c == '\n' || (!comment && !isspace(c)))
+        if (c == '\n' || (!comment && !isspace((unsigned char)c)))
             break;
 
         state->offset++;
@@ -171,7 +167,7 @@ static bool ndL_accept_int(ndL_state_t *state, int *ptr, int min, int max)
     while (i < 64 && tmp.offset < tmp.length) {
         char c = tmp.data[tmp.offset];
 
-        if (!isdigit(c) && c != '-')
+        if (!isdigit((unsigned char)c) && c != '-')
             break;
 
         buf[i++] = c;
@@ -185,10 +181,10 @@ static bool ndL_accept_int(ndL_state_t *state, int *ptr, int min, int max)
     buf[i] = 0;
 
     char *endptr;
+    errno = 0;
+    long long value = strtoll(buf, &endptr, 10);
 
-    long value = strtoll(buf, &endptr, 10);
-
-    if (*endptr || value > max || value < min)
+    if (errno != 0 || *endptr || value > max || value < min)
         return false;
 
     *ptr = (int)value;
@@ -207,7 +203,7 @@ static bool ndL_accept_addr(ndL_state_t *state, nd_addr_t *addr)
     while (i < 64 && tmp.offset < tmp.length) {
         char c = tmp.data[tmp.offset];
 
-        if (!isxdigit(c) && c != '.' && c != ':')
+        if (!isxdigit((unsigned char)c) && c != '.' && c != ':')
             break;
 
         buf[i++] = c;
@@ -239,7 +235,7 @@ static bool ndL_accept_lladdr(ndL_state_t *state, nd_lladdr_t *out)
     while (i < 64 && tmp.offset < tmp.length) {
         char c = tmp.data[tmp.offset];
 
-        if (!isxdigit(c) && c != ':')
+        if (!isxdigit((unsigned char)c) && c != ':')
             break;
 
         buf[i++] = c;
@@ -319,8 +315,9 @@ static bool ndL_accept_bool(ndL_state_t *state, bool *value)
 
 static bool ndL_parse_block(ndL_state_t *state, int scope, void *ptr);
 
-static bool ndL_parse_rule(ndL_state_t *state, ND_UNUSED ndL_cfinfo_t *info, nd_proxy_t *proxy)
+static bool ndL_parse_rule(ndL_state_t *state, ND_UNUSED const ndL_cfinfo_t *info, void *ptr)
 {
+    nd_proxy_t *proxy = (nd_proxy_t *)ptr;
     nd_rule_t *rule = nd_rule_create(proxy);
 
     if (!ndL_accept_addr(state, &rule->addr)) {
@@ -359,8 +356,9 @@ static bool ndL_parse_rule(ndL_state_t *state, ND_UNUSED ndL_cfinfo_t *info, nd_
     return true;
 }
 
-static bool ndL_parse_rewrite(ndL_state_t *state, ND_UNUSED ndL_cfinfo_t *info, nd_rule_t *rule)
+static bool ndL_parse_rewrite(ndL_state_t *state, ND_UNUSED const ndL_cfinfo_t *info, void *ptr)
 {
+    nd_rule_t *rule = (nd_rule_t *)ptr;
     if (!ndL_accept_addr(state, &rule->rewrite_tgt))
         return false;
 
@@ -376,7 +374,7 @@ static bool ndL_parse_rewrite(ndL_state_t *state, ND_UNUSED ndL_cfinfo_t *info, 
     return true;
 }
 
-static bool ndL_parse_proxy(ndL_state_t *state, ND_UNUSED ndL_cfinfo_t *u1, ND_UNUSED void *u2)
+static bool ndL_parse_proxy(ndL_state_t *state, ND_UNUSED const ndL_cfinfo_t *u1, ND_UNUSED void *u2)
 {
     char ifname[IF_NAMESIZE];
 
@@ -393,8 +391,9 @@ static bool ndL_parse_proxy(ndL_state_t *state, ND_UNUSED ndL_cfinfo_t *u1, ND_U
     return ndL_parse_block(state, NDL_PROXY, proxy);
 }
 
-static bool ndL_parse_mode(ndL_state_t *state, ndL_cfinfo_t *info, nd_rule_t *rule)
+static bool ndL_parse_mode(ndL_state_t *state, const ndL_cfinfo_t *info, void *ptr)
 {
+    nd_rule_t *rule = (nd_rule_t *)ptr;
     if (rule->mode != ND_MODE_UNKNOWN) {
         ndL_error(state, "\"static\", \"auto\" and \"iface\" are mutually exclusive");
         return false;
@@ -544,15 +543,27 @@ bool nd_conf_load(const char *path)
         return false;
     }
 
-    struct stat stat;
+    struct stat st;
 
-    if (fstat(fileno(fp), &stat) < 0) {
+    if (fstat(fileno(fp), &st) < 0) {
         nd_log_error("Failed to determine size: %s", strerror(errno));
         fclose(fp);
         return false;
     }
 
-    char *buf = (char *)malloc(stat.st_size);
+    if (!S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > 16 * 1024 * 1024) {
+        nd_log_error("Invalid configuration file size or type");
+        fclose(fp);
+        return false;
+    }
+
+    if (st.st_size == 0) {
+        fclose(fp);
+        return true;
+    }
+
+    size_t len = (size_t)st.st_size;
+    char *buf = (char *)malloc(len);
 
     if (buf == NULL) {
         nd_log_error("Failed to allocate buffer: %s", strerror(errno));
@@ -562,10 +573,10 @@ bool nd_conf_load(const char *path)
 
     bool result = false;
 
-    if (fread(buf, stat.st_size, 1, fp) != 1) {
+    if (fread(buf, len, 1, fp) != 1) {
         nd_log_error("Failed to read config: %s", strerror(errno));
     } else {
-        ndL_state_t state = { .data = buf, .offset = 0, .length = stat.st_size, .column = 0, .line = 1 };
+        ndL_state_t state = { .data = buf, .offset = 0, .length = len, .column = 1, .line = 1 };
 
         // FIXME: Validate configuration
 

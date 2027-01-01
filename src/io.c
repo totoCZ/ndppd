@@ -206,7 +206,7 @@ ssize_t nd_io_recv(nd_io_t *io, struct sockaddr *addr, size_t addrlen, void *msg
         .msg_iovlen = 1,
     };
 
-    int len;
+    ssize_t len;
 
     if ((len = recvmsg(io->fd, &mhdr, 0)) < 0) {
         if (errno != EAGAIN)

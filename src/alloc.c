@@ -136,4 +136,8 @@ void nd_alloc_cleanup()
 {
     ND_LL_FOREACH_S (ndL_chunks, chunk, tmp, next)
         free(chunk);
+
+    ndL_chunks = NULL;
+    memset(ndL_free_objects, 0, sizeof(ndL_free_objects));
+    ndL_alloc_size = NDPPD_CHUNK_ALLOC_SIZE;
 }

@@ -83,15 +83,19 @@ static bool ndL_check_pidfile()
 
 static bool ndL_daemonize()
 {
-    int fd = open(nd_opt_pidfile_path, O_WRONLY | O_CREAT, 0644);
+    int fd = -1;
 
-    if (fd == -1) {
-        return false;
-    }
+    if (nd_opt_pidfile_path != NULL) {
+        fd = open(nd_opt_pidfile_path, O_WRONLY | O_CREAT, 0644);
 
-    if (flock(fd, LOCK_EX | LOCK_NB) < 0) {
-        close(fd);
-        return false;
+        if (fd == -1) {
+            return false;
+        }
+
+        if (flock(fd, LOCK_EX | LOCK_NB) < 0) {
+            close(fd);
+            return false;
+        }
     }
 
     fflush(NULL);
@@ -99,18 +103,21 @@ static bool ndL_daemonize()
     pid_t pid = fork();
 
     if (pid < 0) {
-        // logger::error() << "Failed to fork during daemonize: " << logger::err();
+        if (fd >= 0)
+            close(fd);
         return false;
     }
 
     if (pid > 0) {
-        char buf[21];
-        int len = snprintf(buf, sizeof(buf), "%d", pid);
+        if (fd >= 0) {
+            char buf[21];
+            int len = snprintf(buf, sizeof(buf), "%d", pid);
 
-        if (ftruncate(fd, 0) == -1) {
-            nd_log_error("Failed to write PID file: ftruncate(): %s", strerror(errno));
-        } else if (write(fd, buf, len) != len) {
-            nd_log_error("Failed to write PID file: write(): %s", strerror(errno));
+            if (ftruncate(fd, 0) == -1) {
+                nd_log_error("Failed to write PID file: ftruncate(): %s", strerror(errno));
+            } else if (len < 0 || write(fd, buf, (size_t)len) != len) {
+                nd_log_error("Failed to write PID file: write(): %s", strerror(errno));
+            }
         }
 
         /* Exit without running atexit handlers (ndL_exit): the child daemon now owns the
@@ -123,12 +130,14 @@ static bool ndL_daemonize()
 
     pid_t sid = setsid();
     if (sid < 0) {
-        // logger::error() << "Failed to setsid during daemonize: " << logger::err();
+        if (fd >= 0)
+            close(fd);
         return false;
     }
 
     if (chdir("/") < 0) {
-        // logger::error() << "Failed to change path during daemonize: " << logger::err();
+        if (fd >= 0)
+            close(fd);
         return false;
     }
 
@@ -154,6 +163,7 @@ static void ndL_exit()
 {
     nd_iface_cleanup();
     nd_rt_cleanup();
+    nd_io_cleanup();
     nd_alloc_cleanup();
 }
 
@@ -165,8 +175,17 @@ static void ndL_sig_exit(__attribute__((unused)) int sig)
 #ifdef __linux__
 __attribute__((unused)) static bool ndL_netns(const char *name)
 {
+    if (!name || !name[0] || strchr(name, '/') != NULL) {
+        nd_log_error("Invalid network namespace name \"%s\"", name ? name : "(null)");
+        return false;
+    }
+
     char net_path[128];
-    snprintf(net_path, sizeof(net_path), "/var/run/netns/%s", name);
+    int n = snprintf(net_path, sizeof(net_path), "/var/run/netns/%s", name);
+    if (n < 0 || (size_t)n >= sizeof(net_path)) {
+        nd_log_error("Network namespace name too long \"%s\"", name);
+        return false;
+    }
 
     int fd = open(net_path, O_RDONLY | O_CLOEXEC);
 
